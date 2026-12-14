@@ -11,7 +11,7 @@ const call = async (method, params) => {
   return res.json();
 };
 const tools = await call('tools/list');
-console.assert(tools.result.tools.length === 33, 'tools=33');
+console.assert(tools.result.tools.length === 34, 'tools=34');
 const shell = await call('tools/call', { name: 'shell_exec', arguments: { command: 'echo ok' } });
 console.assert(shell.result.content[0].text.includes('ok'), 'shell ok');
 const unauth = await fetch('http://127.0.0.1:8793/mcp', { method: 'POST', body: '{}' });
