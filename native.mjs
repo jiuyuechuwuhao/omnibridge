@@ -207,6 +207,7 @@ export const NATIVE_TOOLS = [
   T('feishu_search', 'Search Feishu messages via lark-cli.', { query: { type: 'string' }, chat_id: { type: 'string' } }, ['query'], true),
   T('obsidian_search', 'Search Obsidian vault notes.', { query: { type: 'string' }, max_results: { type: 'integer' } }, ['query'], true),
   T('obsidian_read', 'Read an Obsidian note by vault-relative path.', { path: { type: 'string' } }, ['path'], true),
+  T('obsidian_cli', 'Run Obsidian CLI: read/search/create/append/property/backlinks/tasks/tags and dev:screenshot/dev:dom/dev:errors for render verification. Requires Obsidian open.', { command: { type: 'string' }, args: { type: 'array' } }, ['command']),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -347,6 +348,14 @@ export async function nativeCall(name, args = {}) {
       return { ok: true, matches: lines, count: lines.length };
     }
     case 'obsidian_read': return readSlice(join(HOME, 'Obsidian', String(args.path || '')), 1, 400, false);
+    case 'obsidian_cli': {
+      const allowed = ['read','search','create','append','property:set','property:read','backlinks','tasks','tags','aliases','daily:read','daily:append','dev:screenshot','dev:dom','dev:errors','open','outline'];
+      const cmd = String(args.command || '');
+      if (!allowed.includes(cmd)) return { ok: false, error: `obsidian_cli command not allowed: ${cmd}`, allowed };
+      const cliArgs = [cmd, ...(args.args || []).map(String)];
+      const r = await run('/Applications/Obsidian.app/Contents/MacOS/obsidian-cli', cliArgs, HOME, 30);
+      return { ok: r.ok, stdout: r.stdout.slice(0, 8000), stderr: r.stderr.slice(0, 1000) };
+    }
     case 'proc_manage': return proc(args);
     default: return { ok: false, error: `unknown native tool ${name}` };
   }
