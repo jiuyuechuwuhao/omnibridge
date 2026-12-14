@@ -23,8 +23,29 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.3.0');
+  assert.equal(health.version, '2.3.1');
   assert.equal(health.tool_count, 39);
+
+  const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
+  const specData = JSON.parse(spec.result.content[0].text);
+  assert.equal(specData.tools.length, 39, `workspace_spec expected 39 tools, got ${specData.tools.length}`);
+
+  const globRes = await call('tools/call', { name: 'files_glob', arguments: { path: '.agents/mcp/omnibridge', pattern: '*.mjs' } });
+  const globData = JSON.parse(globRes.result.content[0].text);
+  assert.ok(globData.matches.some((m) => m.endsWith('omnibridge.mjs')), 'files_glob matches omnibridge.mjs');
+
+  const symRead = await call('tools/call', { name: 'files_read', arguments: { path: '.agents/mcp/omnibridge/omnibridge.mjs', symbol: 'loadToken', end_line: 30 } });
+  const symData = JSON.parse(symRead.result.content[0].text);
+  assert.equal(symData.ok, true);
+  assert.ok(symData.content.includes('function loadToken'), 'files_read symbol lookup works');
+
+  const searchFiles = await call('tools/call', { name: 'files_search', arguments: { path: '.agents/mcp/omnibridge', pattern: 'VERSION', output_mode: 'files_with_matches' } });
+  const searchFilesData = JSON.parse(searchFiles.result.content[0].text);
+  assert.ok(searchFilesData.matches.some((m) => m.endsWith('omnibridge.mjs')), 'files_search files_with_matches works');
+
+  const searchCtx = await call('tools/call', { name: 'files_search', arguments: { path: '.agents/mcp/omnibridge', pattern: 'const VERSION', context_lines: 1 } });
+  const searchCtxData = JSON.parse(searchCtx.result.content[0].text);
+  assert.ok(searchCtxData.matches.length >= 2, 'files_search context_lines works');
 
   const tools = await call('tools/list');
   const names = new Set(tools.result.tools.map((t) => t.name));
@@ -46,17 +67,40 @@ try {
     ['office_cli', { command: 'rm_rf' }],
     ['doc_convert', { engine: 'pandoc', input: '/etc/passwd' }],
     ['pdf_tool', { action: 'evil_action', file: '~/.omnibridge/token' }],
+    ['obsidian_read', { path: '../../.ssh/id_rsa' }],
+    ['exec_tool', { tool: 'rm_rf' }],
   ];
   for (const [name, args] of negs) {
     const r = await call('tools/call', { name, arguments: args });
     assert.ok(r.result?.isError === true || Boolean(r.error), `expected negative block for ${name}`);
   }
 
-  // Positive real CLI checks
-  mkdirSync(tmpDir, { recursive: true });
+  // Positive real CLI checks & patch rollback / empty dir delete
+  mkdirSync(join(tmpDir, 'empty_sub'), { recursive: true });
+  const rDelDir = await call('tools/call', {
+    name: 'files_delete',
+    arguments: { path: '.omnibridge/_test_tmp/empty_sub', allow_empty_dir: true },
+  });
+  assert.equal(rDelDir.result.isError, false, 'files_delete allow_empty_dir ok');
+  assert.equal(existsSync(join(tmpDir, 'empty_sub')), false, 'empty_sub removed');
+
   const mdPath = join(tmpDir, 'sample.md');
   const docxPath = join(tmpDir, 'sample.docx');
   writeFileSync(mdPath, '# OmniBridge Smoke\n\nHello P0 tools.\n');
+
+  const rPatchFail = await call('tools/call', {
+    name: 'files_patch',
+    arguments: {
+      path: '.omnibridge/_test_tmp/sample.md',
+      edits: [{ target: 'Hello P0 tools.', replacement: 'BROKEN' }],
+      verify: 'false',
+      rollback_on_fail: true,
+    },
+  });
+  assert.equal(rPatchFail.result.isError, true, 'files_patch verify failure returns error');
+  assert.ok(JSON.parse(rPatchFail.result.content[0].text).rolled_back, 'files_patch rolled back');
+  const rReadAfter = await call('tools/call', { name: 'files_read', arguments: { path: '.omnibridge/_test_tmp/sample.md' } });
+  assert.ok(rReadAfter.result.content[0].text.includes('Hello P0 tools.'), 'rollback restored original text');
 
   const rPandoc = await call('tools/call', {
     name: 'doc_convert',

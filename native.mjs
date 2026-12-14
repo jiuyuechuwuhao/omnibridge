@@ -3,7 +3,7 @@
 import { spawn, execFile } from 'node:child_process';
 import {
   readFileSync, writeFileSync, existsSync, readdirSync, statSync,
-  mkdirSync, renameSync, rmSync, copyFileSync, appendFileSync,
+  mkdirSync, renameSync, rmSync, rmdirSync, copyFileSync, appendFileSync,
 } from 'node:fs';
 import { homedir, platform, arch } from 'node:os';
 import { join, resolve, relative, dirname, basename, extname } from 'node:path';
@@ -19,11 +19,11 @@ const EXTRA_BIN_DIRS = [
   '/usr/bin',
   '/bin',
 ];
-const EXEC_ENV = {
+export const EXEC_ENV = {
   ...process.env,
   PATH: [...new Set([...EXTRA_BIN_DIRS, ...(process.env.PATH || '').split(':')].filter(Boolean))].join(':'),
 };
-function resolveBin(name, envKey) {
+export function resolveBin(name, envKey) {
   if (envKey && process.env[envKey]) return process.env[envKey];
   for (const dir of EXTRA_BIN_DIRS) {
     const candidate = join(dir, name);
@@ -256,7 +256,10 @@ export async function nativeCall(name, args = {}) {
     case 'files_glob': {
       const base = jail(args.path || '.');
       const re = globToRe(args.pattern);
-      const hits = walk(base, 8).filter((e) => re.test(rel(join(base, e.path))) || re.test(e.path));
+      const hits = walk(base, 8).filter((e) => {
+        const relToBase = relative(base, join(HOME, e.path));
+        return re.test(relToBase) || re.test(e.path);
+      });
       return { ok: true, matches: hits.slice(0, args.max_results || 200).map((e) => e.path) };
     }
     case 'files_search': return searchOne(args);
@@ -273,7 +276,20 @@ export async function nativeCall(name, args = {}) {
       const abs = jail(args.path);
       return { ok: true, path: rel(abs), symbols: outlineOf(abs).slice(0, args.max_symbols || 200) };
     }
-    case 'files_read': return readSlice(jail(args.path), args.start_line || 1, args.end_line || 200, !!args.line_numbers);
+    case 'files_read': {
+      const abs = jail(args.path);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.path}` };
+      if (statSync(abs).isDirectory()) return { ok: false, error: `path is a directory: ${args.path}` };
+      let start = args.start_line || 1;
+      let end = args.end_line || 200;
+      if (args.symbol) {
+        const sym = outlineOf(abs).find((s) => s.name === args.symbol || s.text.includes(args.symbol));
+        if (!sym) return { ok: false, error: `symbol not found: ${args.symbol}` };
+        start = sym.line;
+        end = args.end_line || (start + 120);
+      }
+      return readSlice(abs, start, end, !!args.line_numbers);
+    }
     case 'files_read_batch': {
       const items = (args.items || []).slice(0, 10).map((it) =>
         readSlice(jail(it.path), it.start_line || 1, it.end_line || 120, !!(it.line_numbers ?? args.line_numbers)));
@@ -281,6 +297,8 @@ export async function nativeCall(name, args = {}) {
     }
     case 'files_read_image': {
       const abs = jail(args.path);
+      if (SECRET_RE.test(abs)) return { ok: false, error: 'secret-like file refused' };
+      if (!existsSync(abs)) return { ok: false, error: `image not found: ${args.path}` };
       const buf = readFileSync(abs);
       if (buf.length > 4 * 1024 * 1024) return { ok: false, error: 'image over 4MiB' };
       const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }[extname(abs).toLowerCase()] || 'application/octet-stream';
@@ -300,13 +318,35 @@ export async function nativeCall(name, args = {}) {
       const done = [];
       for (const b of batches) {
         const abs = jail(b.path);
+        if (!existsSync(abs)) {
+          checkpoints({ action: 'restore', cp_id: cp });
+          return { ok: false, error: `file not found: ${b.path}`, rolled_back: true, checkpoint: cp };
+        }
         let text = readFileSync(abs, 'utf8');
         for (const e of b.edits || []) {
-          if (!text.includes(e.target)) return { ok: false, error: `target not found in ${b.path}`, checkpoint: cp };
+          if (!text.includes(e.target)) {
+            checkpoints({ action: 'restore', cp_id: cp });
+            return { ok: false, error: `target not found in ${b.path}`, rolled_back: true, checkpoint: cp };
+          }
           text = e.replace_all ? text.split(e.target).join(e.replacement) : text.replace(e.target, e.replacement);
         }
         writeFileSync(abs, text);
         done.push(rel(abs));
+      }
+      if (args.verify) {
+        const vCmd = typeof args.verify === 'string' ? args.verify : String(args.verify.command || '');
+        const vCwd = jail((typeof args.verify === 'object' && args.verify?.cwd) || '.');
+        if (vCmd) {
+          const vr = await shellRun(vCmd, vCwd, 30);
+          if (!vr.ok) {
+            let rolledBack = false;
+            if (args.rollback_on_fail !== false) {
+              checkpoints({ action: 'restore', cp_id: cp });
+              rolledBack = true;
+            }
+            return { ok: false, verify_failed: true, rolled_back: rolledBack, verify: vr, checkpoint: cp };
+          }
+        }
       }
       return { ok: true, patched: done, checkpoint: cp };
     }
@@ -319,8 +359,13 @@ export async function nativeCall(name, args = {}) {
     }
     case 'files_delete': {
       const abs = jail(args.path);
+      if (!existsSync(abs)) return { ok: false, error: `path not found: ${args.path}` };
       const cp = checkpoint([args.path], 'files_delete');
-      rmSync(abs, { recursive: !!args.recursive, force: false });
+      if (statSync(abs).isDirectory() && args.allow_empty_dir && !args.recursive) {
+        rmdirSync(abs);
+      } else {
+        rmSync(abs, { recursive: !!args.recursive, force: false });
+      }
       return { ok: true, deleted: rel(abs), checkpoint: cp };
     }
     case 'local_http_check': {
@@ -337,10 +382,16 @@ export async function nativeCall(name, args = {}) {
     }
     case 'exec_tool': {
       const cwd = jail(args.cwd || '.');
+      if (args.tool !== 'shell' && !TOOL_CMD[args.tool]) {
+        return { ok: false, error: `tool not allowlisted: ${args.tool}`, allowed: ['shell', ...Object.keys(TOOL_CMD)] };
+      }
       return shellRun(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 20, 30));
     }
     case 'job_submit': {
       const cwd = jail(args.cwd || '.');
+      if (args.tool !== 'shell' && !TOOL_CMD[args.tool]) {
+        return { ok: false, error: `tool not allowlisted: ${args.tool}`, allowed: ['shell', ...Object.keys(TOOL_CMD)] };
+      }
       const job = spawnJob(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 300, 600));
       if (args.wait_sec) await new Promise((r) => setTimeout(r, Math.min(args.wait_sec, 25) * 1000));
       return jobView(job);
@@ -363,16 +414,51 @@ export async function nativeCall(name, args = {}) {
     case 'memory_manage': return memory(args);
     case 'collab_board': return collab(args);
     case 'feishu_search': {
-      const r = await run(resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI'), ['im', '+messages-search', '--query', String(args.query || '')], HOME, 25);
-      return { ok: r.ok, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
+      const larkBin = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
+      const query = String(args.query || '');
+      const chatId = String(args.chat_id || '').trim();
+      const searchArgs = ['im', '+messages-search', '--as', 'user', '--no-reactions', '--page-size', '20', '--query', query];
+      if (chatId) searchArgs.push('--chat-id', chatId);
+      const r = await run(larkBin, searchArgs, HOME, 25);
+      if (r.ok) {
+        return { ok: true, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
+      }
+      const errText = `${r.stdout}\n${r.stderr}`;
+      if (errText.includes('missing_scope') && chatId) {
+        const fb = await run(larkBin, ['im', '+chat-messages-list', '--as', 'user', '--chat-id', chatId, '--page-size', '50', '--order', 'desc', '--no-reactions'], HOME, 25);
+        if (fb.ok) {
+          try {
+            const parsed = JSON.parse(fb.out || fb.stdout);
+            const msgs = Array.isArray(parsed?.data?.messages) ? parsed.data.messages : [];
+            const qLower = query.toLowerCase();
+            const matches = msgs.filter((m) => !qLower || JSON.stringify(m).toLowerCase().includes(qLower)).slice(0, 20);
+            return {
+              ok: true,
+              fallback: 'chat_messages_list_filter',
+              note: 'missing search:message OAuth scope; filtered latest 50 messages in chat',
+              chat_id: chatId,
+              query,
+              count: matches.length,
+              matches,
+            };
+          } catch {}
+        }
+      }
+      return { ok: false, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
     }
     case 'obsidian_search': {
       const vault = join(HOME, 'Obsidian');
-      const r = await run('rg', ['-n', '-i', '--max-count', '3', '-g', '*.md', '--', String(args.query || ''), vault], HOME, 25);
+      const r = await run(resolveBin('rg'), ['-n', '-i', '--max-count', '3', '-g', '*.md', '--', String(args.query || ''), vault], HOME, 25);
       const lines = r.stdout.split('\n').filter(Boolean).slice(0, args.max_results || 30).map((l) => l.replace(vault + '/', ''));
       return { ok: true, matches: lines, count: lines.length };
     }
-    case 'obsidian_read': return readSlice(join(HOME, 'Obsidian', String(args.path || '')), 1, 400, false);
+    case 'obsidian_read': {
+      const vault = join(HOME, 'Obsidian');
+      const abs = resolve(vault, String(args.path || ''));
+      if (abs !== vault && !abs.startsWith(vault + '/')) return { ok: false, error: `obsidian path outside vault: ${args.path}` };
+      if (!existsSync(abs)) return { ok: false, error: `note not found: ${args.path}` };
+      return readSlice(abs, 1, 400, false);
+    }
     case 'obsidian_cli': {
       const allowed = ['read','search','create','append','property:set','property:read','backlinks','tasks','tags','aliases','daily:read','daily:append','dev:screenshot','dev:dom','dev:errors','open','outline'];
       const cmd = String(args.command || '');
@@ -500,16 +586,23 @@ function jobView(job, tail = 8000) {
 }
 async function searchOne(args) {
   const base = jail(args.path || '.');
-  const rgArgs = ['-n', '--max-count', '5'];
+  const rgArgs = [];
+  const mode = args.output_mode || 'content';
+  if (mode === 'files_with_matches') rgArgs.push('-l');
+  else if (mode === 'count') rgArgs.push('-c');
+  else {
+    rgArgs.push('-n', '--max-count', '5');
+    if (args.context_lines > 0) rgArgs.push('-C', String(Math.min(Number(args.context_lines) || 0, 10)));
+  }
   if (!args.case_sensitive) rgArgs.push('-i');
   if (args.glob) rgArgs.push('-g', args.glob);
   rgArgs.push('--', String(args.pattern), base);
-  const r = await run('rg', rgArgs, HOME, 25);
+  const r = await run(resolveBin('rg'), rgArgs, HOME, 25);
   const lines = r.stdout.split('\n').filter(Boolean)
     .filter((l) => !SECRET_RE.test(l.split(':')[0]))
     .slice(0, args.max_results || 50)
     .map((l) => l.replace(HOME + '/', ''));
-  return { ok: true, pattern: args.pattern, matches: lines, count: lines.length };
+  return { ok: true, pattern: args.pattern, output_mode: mode, matches: lines, count: lines.length };
 }
 function checkpoints(args) {
   const base = join(STATE, 'checkpoints');

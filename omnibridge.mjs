@@ -4,18 +4,16 @@
 // never hardcoded) + DSH read-only status tools. No GemBridge dependency.
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
-import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall } from './native.mjs';
+import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall, EXEC_ENV, resolveBin } from './native.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
-const LARK_CLI = process.env.OMNIBRIDGE_LARK_CLI
-  || ['/opt/homebrew/bin/lark-cli', '/usr/local/bin/lark-cli', join(homedir(), '.local', 'bin', 'lark-cli')].find((p) => existsSync(p))
-  || 'lark-cli';
+const LARK_CLI = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
 
 function loadToken() {
   if (process.env.OMNIBRIDGE_TOKEN) return process.env.OMNIBRIDGE_TOKEN;
@@ -49,6 +47,8 @@ const FEISHU_TOOL = {
     properties: {
       chat_id: { type: 'string', description: 'Target Feishu conversation ID (oc_...) given in the dispatch. Required unless a default is configured in the environment.' },
       text: { type: 'string', description: 'Full report text, beginning with the three-part header.' },
+      as: { type: 'string', enum: ['user', 'bot'], description: 'Optional identity override (user|bot).' },
+      markdown: { type: 'boolean', description: 'Send as markdown post instead of plain text.' },
     },
     required: ['chat_id', 'text'],
     additionalProperties: false,
@@ -61,8 +61,20 @@ const LOCAL_TOOLS = [
   { name: 'git_status', description: 'Read-only git snapshot of a repo: branch, HEAD, dirty file count and list, last 5 commits. For supervisor verification without composing shell commands.',
     inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'Absolute path to the git repo.' } }, required: ['repo'], additionalProperties: false },
     annotations: { title: 'Git Status', readOnlyHint: true } },
-  { name: 'feishu_read', description: 'Read recent messages from a Feishu conversation named by chat_id. Read-only companion to feishu_report.',
-    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, limit: { type: 'number', description: 'Max messages, default 20.' } }, required: ['chat_id'], additionalProperties: false },
+  { name: 'feishu_read', description: 'Read recent messages from a Feishu conversation named by chat_id via lark-cli im +chat-messages-list. Read-only companion to feishu_report.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string', description: 'Target Feishu chat ID (oc_...).' },
+        limit: { type: 'number', description: 'Max messages (1-50), default 20.' },
+        page_size: { type: 'number', description: 'Alias of limit (1-50).' },
+        as: { type: 'string', enum: ['user', 'bot'], description: 'Identity type, default user.' },
+        order: { type: 'string', enum: ['desc', 'asc'], description: 'Sort order, default desc (newest first).' },
+        page_token: { type: 'string', description: 'Pagination token from previous response.' },
+      },
+      required: ['chat_id'],
+      additionalProperties: false,
+    },
     annotations: { title: 'Feishu Read', readOnlyHint: true, openWorldHint: true } },
   { name: 'dispatch_registry', description: 'Read the DSH dispatch registry: updatedAt, claim count and claims. Read-only.',
     inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Registry path, default ~/.dsh/dispatch-registry.json' } }, additionalProperties: false },
@@ -79,7 +91,7 @@ const TOOL_COUNT = NATIVE_TOOLS.length + LOCAL_TOOLS.length;
 
 function run(cmd, args, cwd) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
+    execFile(cmd, args, { cwd, env: EXEC_ENV, timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => resolve({ ok: !err, out: `${stdout || ''}`.trim(), err: `${stderr || ''}`.trim() }));
   });
 }
@@ -90,7 +102,7 @@ async function localCall(name, args) {
     const text = String(args?.text || '').trim();
     if (!chatId) return { ok: false, error: 'chat_id is required: name the target Feishu conversation in the dispatch' };
     if (!text) return { ok: false, error: 'text is required' };
-    return feishuReport(chatId, text);
+    return feishuReport(chatId, text, { as: args?.as, markdown: args?.markdown });
   }
   if (name === 'git_status') {
     const repo = String(args?.repo || '');
@@ -104,16 +116,56 @@ async function localCall(name, args) {
     return { ok: head.ok, repo, branch: branch.out, head: head.out, dirty_count: dirty.length, dirty: dirty.slice(0, 50), last_commits: log.out.split('\n').filter(Boolean), error: head.err || undefined };
   }
   if (name === 'feishu_read') {
-    const limit = String(Math.min(Math.max(Number(args?.limit) || 20, 1), 100));
-    const r = await run(LARK_CLI, ['im', '+messages-list', '--chat-id', String(args?.chat_id || ''), '--limit', limit]);
-    return { ok: r.ok, raw: (r.out || r.err).slice(0, 8000) };
+    const chatId = String(args?.chat_id || '').trim();
+    if (!chatId) return { ok: false, error: 'chat_id is required' };
+    const pageSize = String(Math.min(Math.max(Number(args?.limit ?? args?.page_size) || 20, 1), 50));
+    const asId = args?.as === 'bot' ? 'bot' : 'user';
+    const order = args?.order === 'asc' ? 'asc' : 'desc';
+    const cliArgs = ['im', '+chat-messages-list', '--as', asId, '--chat-id', chatId, '--page-size', pageSize, '--order', order, '--no-reactions'];
+    if (args?.page_token) cliArgs.push('--page-token', String(args.page_token));
+    const r = await run(LARK_CLI, cliArgs);
+    try {
+      const parsed = JSON.parse(r.out);
+      if (parsed && parsed.ok !== false) {
+        const allMsgs = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
+        const messages = [];
+        let budget = 12000;
+        for (const m of allMsgs) {
+          const s = JSON.stringify(m);
+          if (messages.length > 0 && budget - s.length < 0) break;
+          messages.push(m);
+          budget -= s.length;
+        }
+        return {
+          ok: true,
+          chat_id: chatId,
+          identity: parsed.identity || asId,
+          count: messages.length,
+          has_more: Boolean(parsed.data?.has_more) || messages.length < allMsgs.length,
+          page_token: parsed.data?.page_token || null,
+          messages,
+        };
+      }
+      return { ok: false, error: parsed?.error || r.err || r.out.slice(0, 2000) };
+    } catch {
+      return { ok: false, error: (r.err || r.out || 'failed to parse lark-cli output').slice(0, 2000) };
+    }
   }
   if (name === 'dispatch_registry') {
     const path = String(args?.path || join(homedir(), '.dsh', 'dispatch-registry.json'));
     try {
       const data = JSON.parse(readFileSync(path, 'utf8'));
       const claims = data.claims || data.tickets || [];
-      return { ok: true, path, updatedAt: data.updatedAt || null, claim_count: Array.isArray(claims) ? claims.length : Object.keys(claims).length, claims };
+      const history = Array.isArray(data.history) ? data.history : [];
+      return {
+        ok: true,
+        path,
+        updatedAt: data.updatedAt || null,
+        claim_count: Array.isArray(claims) ? claims.length : Object.keys(claims).length,
+        claims,
+        history_count: history.length,
+        recent_history: history.slice(-5),
+      };
     } catch (e) { return { ok: false, path, error: String(e?.message || e) }; }
   }
   if (name === 'seal_status') {
@@ -168,10 +220,13 @@ async function upstream(msg) {
   throw new Error(`Upstream returned unparseable body (HTTP ${res.status})`);
 }
 
-function feishuReport(chatId, text) {
+function feishuReport(chatId, text, opts = {}) {
   return new Promise((resolve) => {
-    execFile(LARK_CLI, ['im', '+messages-send', '--chat-id', chatId, '--text', text],
-      { timeout: 30000, maxBuffer: 1024 * 1024 },
+    const cliArgs = ['im', '+messages-send'];
+    if (opts.as === 'user' || opts.as === 'bot') cliArgs.push('--as', opts.as);
+    cliArgs.push('--chat-id', chatId, opts.markdown ? '--markdown' : '--text', text);
+    execFile(LARK_CLI, cliArgs,
+      { env: EXEC_ENV, timeout: 30000, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         const out = `${stdout || ''}\n${stderr || ''}`.trim();
         if (err) return resolve({ ok: false, error: out || String(err) });
@@ -210,6 +265,9 @@ async function handle(msg) {
     }
     if (method === 'tools/call' && NATIVE_NAMES.has(params?.name)) {
       const r = await nativeCall(params.name, params?.arguments || {}); audit(params.name, r.ok !== false);
+      if (params.name === 'workspace_spec' && Array.isArray(r.tools)) {
+        r.tools = [...NATIVE_NAMES, ...LOCAL_NAMES];
+      }
       return toolText(id, JSON.stringify(r), r.ok === false);
     }
     if (method === 'initialize') {
