@@ -1,0 +1,278 @@
+#!/usr/bin/env node
+// OmniBridge: one integrated MCP for cloud agents without local tools.
+// 24 self-implemented tools + feishu_report (chat named per dispatch,
+// never hardcoded) + DSH read-only five. No GemBridge dependency.
+import { createInterface } from 'node:readline';
+import { createServer } from 'node:http';
+import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall } from './native.mjs';
+import { execFile } from 'node:child_process';
+import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
+const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
+const LARK_CLI = process.env.OMNIBRIDGE_LARK_CLI || '/opt/homebrew/bin/lark-cli';
+
+function loadToken() {
+  if (process.env.OMNIBRIDGE_TOKEN) return process.env.OMNIBRIDGE_TOKEN;
+  if (process.env.TASK_GATEWAY_TOKEN) return process.env.TASK_GATEWAY_TOKEN;
+  const candidates = [
+    process.env.OMNIBRIDGE_GATEWAY_ENV,
+    join(homedir(), '.local-agent-gateway', 'gateway.env'),
+    join(homedir(), '.config', 'gembridge', 'gateway.env'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (!existsSync(p)) continue;
+      for (const line of readFileSync(p, 'utf8').split(/\r?\n/)) {
+        const m = line.match(/^\s*(?:export\s+)?TASK_GATEWAY_TOKEN\s*=\s*(.+?)\s*$/);
+        if (m) return m[1].replace(/^['"]|['"]$/g, '');
+      }
+    } catch { /* keep looking */ }
+  }
+  return '';
+}
+const TOKEN = loadToken();
+const TOKENS = new Set([TOKEN].filter(Boolean));
+try { const t = readFileSync(join(homedir(), '.omnibridge', 'token'), 'utf8').trim(); if (t) TOKENS.add(t); } catch {}
+let sessionId = '';
+
+const FEISHU_TOOL = {
+  name: 'feishu_report',
+  description: 'Send a report to a Feishu conversation named by chat_id at dispatch time and return the message_id. The target chat is a call parameter, never hardcoded; different tasks may report to different chats. Use at start, midpoint, and completion of every task. The text must begin with the three-part header: instance, reporter with current time, and subject.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      chat_id: { type: 'string', description: 'Target Feishu conversation ID (oc_...) given in the dispatch. Required unless a default is configured in the environment.' },
+      text: { type: 'string', description: 'Full report text, beginning with the three-part header.' },
+    },
+    required: ['chat_id', 'text'],
+    additionalProperties: false,
+  },
+  annotations: { title: 'Feishu Report', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+};
+
+const LOCAL_TOOLS = [
+  FEISHU_TOOL,
+  { name: 'git_status', description: 'Read-only git snapshot of a repo: branch, HEAD, dirty file count and list, last 5 commits. For supervisor verification without composing shell commands.',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'Absolute path to the git repo.' } }, required: ['repo'], additionalProperties: false },
+    annotations: { title: 'Git Status', readOnlyHint: true } },
+  { name: 'feishu_read', description: 'Read recent messages from a Feishu conversation named by chat_id. Read-only companion to feishu_report.',
+    inputSchema: { type: 'object', properties: { chat_id: { type: 'string' }, limit: { type: 'number', description: 'Max messages, default 20.' } }, required: ['chat_id'], additionalProperties: false },
+    annotations: { title: 'Feishu Read', readOnlyHint: true, openWorldHint: true } },
+  { name: 'dispatch_registry', description: 'Read the DSH dispatch registry: updatedAt, claim count and claims. Read-only.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Registry path, default ~/.dsh/dispatch-registry.json' } }, additionalProperties: false },
+    annotations: { title: 'Dispatch Registry', readOnlyHint: true } },
+  { name: 'seal_status', description: 'Read the DSH seal ledger: total sealed rows, last rows with SHA. Read-only north-star reading.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Seal ledger path, default ~/.dsh/seal-batches.jsonl' }, tail: { type: 'number', description: 'Last N rows, default 5.' } }, additionalProperties: false },
+    annotations: { title: 'Seal Status', readOnlyHint: true } },
+  { name: 'gate_report', description: 'Read the highest-round validation.json under a job rework-rounds directory. Read-only gate verdict.',
+    inputSchema: { type: 'object', properties: { job_dir: { type: 'string', description: 'Job directory containing rework-rounds/round-N/validation.json' } }, required: ['job_dir'], additionalProperties: false },
+    annotations: { title: 'Gate Report', readOnlyHint: true } },
+];
+const LOCAL_NAMES = new Set(LOCAL_TOOLS.map((t) => t.name));
+
+function run(cmd, args, cwd) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { cwd, timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => resolve({ ok: !err, out: `${stdout || ''}`.trim(), err: `${stderr || ''}`.trim() }));
+  });
+}
+
+async function localCall(name, args) {
+  if (name === 'feishu_report') {
+    const chatId = String(args?.chat_id || DEFAULT_FEISHU_CHAT_ID || '').trim();
+    const text = String(args?.text || '').trim();
+    if (!chatId) return { ok: false, error: 'chat_id is required: name the target Feishu conversation in the dispatch' };
+    if (!text) return { ok: false, error: 'text is required' };
+    return feishuReport(chatId, text);
+  }
+  if (name === 'git_status') {
+    const repo = String(args?.repo || '');
+    const [branch, head, status, log] = await Promise.all([
+      run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repo),
+      run('git', ['rev-parse', '--short', 'HEAD'], repo),
+      run('git', ['status', '--porcelain'], repo),
+      run('git', ['log', '--oneline', '-5'], repo),
+    ]);
+    const dirty = status.out ? status.out.split('\n') : [];
+    return { ok: head.ok, repo, branch: branch.out, head: head.out, dirty_count: dirty.length, dirty: dirty.slice(0, 50), last_commits: log.out.split('\n').filter(Boolean), error: head.err || undefined };
+  }
+  if (name === 'feishu_read') {
+    const limit = String(Math.min(Math.max(Number(args?.limit) || 20, 1), 100));
+    const r = await run(LARK_CLI, ['im', '+messages-list', '--chat-id', String(args?.chat_id || ''), '--limit', limit]);
+    return { ok: r.ok, raw: (r.out || r.err).slice(0, 8000) };
+  }
+  if (name === 'dispatch_registry') {
+    const path = String(args?.path || join(homedir(), '.dsh', 'dispatch-registry.json'));
+    try {
+      const data = JSON.parse(readFileSync(path, 'utf8'));
+      const claims = data.claims || data.tickets || [];
+      return { ok: true, path, updatedAt: data.updatedAt || null, claim_count: Array.isArray(claims) ? claims.length : Object.keys(claims).length, claims };
+    } catch (e) { return { ok: false, path, error: String(e?.message || e) }; }
+  }
+  if (name === 'seal_status') {
+    const path = String(args?.path || join(homedir(), '.dsh', 'seal-batches.jsonl'));
+    const tail = Math.min(Math.max(Number(args?.tail) || 5, 1), 50);
+    try {
+      const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim());
+      return { ok: true, path, total_rows: lines.length, last: lines.slice(-tail).map((l) => { try { return JSON.parse(l); } catch { return l; } }) };
+    } catch (e) { return { ok: false, path, error: String(e?.message || e) }; }
+  }
+  if (name === 'gate_report') {
+    const base = join(String(args?.job_dir || ''), 'rework-rounds');
+    try {
+      const rounds = readdirSync(base).filter((d) => /^round-\d+$/.test(d))
+        .sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)));
+      if (!rounds.length) return { ok: false, error: `no round-N under ${base}` };
+      const top = rounds[rounds.length - 1];
+      const file = join(base, top, 'validation.json');
+      return { ok: true, round: top, file, mtime: statSync(file).mtime.toISOString(), validation: JSON.parse(readFileSync(file, 'utf8')) };
+    } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+  }
+  return { ok: false, error: `unknown local tool ${name}` };
+}
+
+let capture = null;
+function send(obj) { if (capture) { capture.push(obj); return; } process.stdout.write(JSON.stringify(obj) + '\n'); }
+function result(id, value) { send({ jsonrpc: '2.0', id, result: value }); }
+function rpcError(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
+function toolText(id, text, isError = false) {
+  result(id, { content: [{ type: 'text', text }], isError });
+}
+
+async function upstream(msg) {
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+  if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
+  if (sessionId) headers['mcp-session-id'] = sessionId;
+  const res = await fetch(UPSTREAM, { method: 'POST', headers, body: JSON.stringify(msg) });
+  const sid = res.headers.get('mcp-session-id');
+  if (sid) sessionId = sid;
+  const body = await res.text();
+  if (!body.trim()) return null;
+  // Accept plain JSON or SSE-framed JSON.
+  try { return JSON.parse(body); } catch { /* fall through */ }
+  for (const line of body.split(/\r?\n/)) {
+    if (line.startsWith('data:')) {
+      try { return JSON.parse(line.slice(5).trim()); } catch { /* keep scanning */ }
+    }
+  }
+  throw new Error(`Upstream returned unparseable body (HTTP ${res.status})`);
+}
+
+function feishuReport(chatId, text) {
+  return new Promise((resolve) => {
+    execFile(LARK_CLI, ['im', '+messages-send', '--chat-id', chatId, '--text', text],
+      { timeout: 30000, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const out = `${stdout || ''}\n${stderr || ''}`.trim();
+        if (err) return resolve({ ok: false, error: out || String(err) });
+        let messageId = '';
+        try {
+          const parsed = JSON.parse(stdout);
+          messageId = parsed?.data?.message_id || parsed?.message_id || parsed?.data?.messageId || '';
+        } catch { /* raw output below */ }
+        if (!messageId) {
+          const m = out.match(/om_[A-Za-z0-9]+/);
+          if (m) messageId = m[0];
+        }
+        resolve({ ok: true, chat_id: chatId, message_id: messageId, raw: out.slice(0, 2000) });
+      });
+  });
+}
+
+function audit(tool, ok) {
+  try {
+    const dir = join(homedir(), '.omnibridge'); mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), tool, ok }) + '\n');
+  } catch {}
+}
+async function handle(msg) {
+  const { id, method, params } = msg;
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
+  try {
+    if (method === 'ping') { if (hasId) result(id, {}); return; }
+    if (typeof method === 'string' && method.startsWith('notifications/')) {
+      upstream(msg).catch(() => {});
+      return;
+    }
+    if (method === 'tools/call' && LOCAL_NAMES.has(params?.name)) {
+      const r = await localCall(params.name, params?.arguments || {}); audit(params.name, r.ok !== false);
+      return toolText(id, JSON.stringify(r), r.ok === false);
+    }
+    if (method === 'tools/call' && NATIVE_NAMES.has(params?.name)) {
+      const r = await nativeCall(params.name, params?.arguments || {}); audit(params.name, r.ok !== false);
+      return toolText(id, JSON.stringify(r), r.ok === false);
+    }
+    if (method === 'initialize') {
+      return result(id, {
+        protocolVersion: params?.protocolVersion || '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'omnibridge', version: '2.1.0' },
+        instructions: 'OmniBridge native: 24 self-implemented tools + feishu_report + DSH read-only five. feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.',
+      });
+    }
+    if (method === 'tools/list') {
+      return result(id, { tools: [...NATIVE_TOOLS, ...LOCAL_TOOLS] });
+    }
+    const resp = await upstream(msg);
+    if (!hasId) return;
+    if (!resp) return rpcError(id, -32603, 'Empty upstream response');
+    if (method === 'initialize' && resp.result) {
+      resp.result.serverInfo = { name: 'omnibridge', version: '1.0.0' };
+      resp.result.instructions = `${resp.result.instructions || ''}\nOmniBridge adds feishu_report(chat_id, text): the target Feishu conversation is named in each dispatch, never hardcoded. Report at start, midpoint, and completion of every task, and cite the returned message_id.`.trim();
+    }
+    if (method === 'tools/list' && resp.result?.tools) {
+      const have = new Set(resp.result.tools.map((t) => t.name));
+      resp.result.tools = [...resp.result.tools, ...LOCAL_TOOLS.filter((t) => !have.has(t.name))];
+    }
+    send(resp);
+  } catch (e) {
+    if (hasId) rpcError(id, -32603, `OmniBridge error: ${e?.message || e}`);
+  }
+}
+
+const rl = process.argv.includes('--http') ? null : createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl?.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+  if (Array.isArray(msg)) { for (const m of msg) handle(m); return; }
+  handle(msg);
+});
+
+
+if (process.argv.includes('--http')) {
+  const port = Number(process.env.OMNIBRIDGE_HTTP_PORT) || 8790;
+  createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname.endsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, name: 'omnibridge', tools: 'upstream+local' }));
+    }
+    if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
+    if (TOKENS.size && !TOKENS.has(String(req.headers.authorization || '').replace(/^Bearer /, ''))) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'unauthorized' }));
+    }
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', async () => {
+      let msg;
+      try { msg = JSON.parse(body); } catch { res.writeHead(400); return res.end(); }
+      const out = [];
+      capture = out;
+      try {
+        for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m);
+      } finally { capture = null; }
+      if (!out.length) { res.writeHead(202); return res.end(); }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(out.length === 1 ? out[0] : out));
+    });
+  }).listen(port, '127.0.0.1', () => console.error(`omnibridge http on 127.0.0.1:${port}`));
+}

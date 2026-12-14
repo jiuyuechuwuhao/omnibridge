@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "omnibridge": {
+      "command": "node",
+      "args": ["/absolute/path/to/omnibridge/omnibridge.mjs"]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "omnibridge",
+  "version": "2.1.0",
+  "description": "One integrated MCP for cloud agents without local tools: files, shell, jobs, checkpoints, memory, Feishu report.",
+  "type": "module",
+  "license": "MIT",
+  "bin": { "omnibridge": "omnibridge.mjs" },
+  "scripts": { "start": "node omnibridge.mjs", "http": "node omnibridge.mjs --http", "test": "node test.mjs" },
+  "engines": { "node": ">=18" }
+}

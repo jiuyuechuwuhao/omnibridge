@@ -1,0 +1,459 @@
+// OmniBridge native tools: self-implemented replacements for the 24
+// GemBridge-passthrough tools. Same names, compatible parameters.
+import { spawn, execFile } from 'node:child_process';
+import {
+  readFileSync, writeFileSync, existsSync, readdirSync, statSync,
+  mkdirSync, renameSync, rmSync, copyFileSync, appendFileSync,
+} from 'node:fs';
+import { homedir, platform, arch } from 'node:os';
+import { join, resolve, relative, dirname, basename, extname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const HOME = homedir();
+const STATE = join(HOME, '.omnibridge');
+const SKIP = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next']);
+const SECRET_RE = /(^|\/)(\.env[^/]*|.*\.pem|.*\.key|id_rsa[^/]*|credentials[^/]*|.*secret[^/]*)$/i;
+
+function jail(p) {
+  let s = String(p || '.');
+  if (s.startsWith('@mount/')) s = s.slice(7);
+  if (s.startsWith('~/')) s = join(HOME, s.slice(2));
+  const abs = resolve(HOME, s);
+  if (abs !== HOME && !abs.startsWith(HOME + '/')) throw new Error(`path outside home: ${p}`);
+  return abs;
+}
+function rel(abs) { return relative(HOME, abs) || '.'; }
+function ensureState() { mkdirSync(STATE, { recursive: true }); }
+function readJson(path, fallback) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; }
+}
+function writeJson(path, data) {
+  ensureState(); mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(data, null, 2));
+}
+function run(cmd, args, cwd, timeoutSec = 20) {
+  return new Promise((res) => {
+    execFile(cmd, args, { cwd, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => res({
+        ok: !err, exit_code: err?.code ?? 0,
+        stdout: String(stdout || ''), stderr: String(stderr || ''),
+      }));
+  });
+}
+function shellRun(command, cwd, timeoutSec = 20) {
+  return new Promise((res) => {
+    const t0 = Date.now();
+    execFile('/bin/zsh', ['-lc', command], { cwd, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => res({
+        ok: !err, exit_code: typeof err?.code === 'number' ? err.code : (err ? 1 : 0),
+        elapsed_sec: Math.round((Date.now() - t0) / 10) / 100,
+        stdout: String(stdout || ''), stderr: String(stderr || ''),
+      }));
+  });
+}
+
+// ---------- checkpoints ----------
+function checkpoint(paths, label) {
+  ensureState();
+  const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const dir = join(STATE, 'checkpoints', id);
+  mkdirSync(dir, { recursive: true });
+  const saved = [];
+  for (const p of paths) {
+    const abs = jail(p);
+    if (existsSync(abs) && statSync(abs).isFile()) {
+      const dest = join(dir, rel(abs));
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(abs, dest);
+      saved.push(rel(abs));
+    }
+  }
+  writeJson(join(dir, 'meta.json'), { id, label: label || '', at: new Date().toISOString(), files: saved });
+  try {
+    const all = readdirSync(join(STATE, 'checkpoints')).sort();
+    for (const old of all.slice(0, Math.max(0, all.length - 50))) rmSync(join(STATE, 'checkpoints', old), { recursive: true, force: true });
+  } catch {}
+  return id;
+}
+
+// ---------- file walking ----------
+function walk(dir, depth, out = []) {
+  if (depth < 0) return out;
+  let entries = [];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    if (SKIP.has(e.name)) continue;
+    const abs = join(dir, e.name);
+    out.push({ path: rel(abs), type: e.isDirectory() ? 'dir' : 'file' });
+    if (e.isDirectory() && depth > 0) walk(abs, depth - 1, out);
+    if (out.length > 5000) return out;
+  }
+  return out;
+}
+function globToRe(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*') {
+      if (glob[i + 1] === '*') { re += '.*'; i++; if (glob[i + 1] === '/') i++; }
+      else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if (c === '{') {
+      const end = glob.indexOf('}', i);
+      const parts = glob.slice(i + 1, end).split(',').map((p) => p.replace(/[.+^$()|[\]\\]/g, '\\$&'));
+      re += `(?:${parts.join('|')})`; i = end;
+    } else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+function outlineOf(abs) {
+  const lines = readFileSync(abs, 'utf8').split('\n');
+  const out = [];
+  const pats = [
+    /^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)/, /^\s*class\s+(\w+)/,
+    /^\s*(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\(/, /^\s*def\s+(\w+)/,
+    /^(#{1,6})\s+(.+)/, /^\s*(\w+)\s*[:=]\s*(?:async\s*)?function/,
+  ];
+  lines.forEach((line, i) => {
+    for (const p of pats) {
+      const m = line.match(p);
+      if (m) { out.push({ line: i + 1, name: (m[2] || m[1] || '').trim(), text: line.trim().slice(0, 120) }); break; }
+    }
+  });
+  return out;
+}
+function readSlice(abs, start = 1, end = 200, lineNumbers = false) {
+  if (SECRET_RE.test(abs)) return { ok: false, error: 'secret-like file refused' };
+  const lines = readFileSync(abs, 'utf8').split('\n');
+  const slice = lines.slice(start - 1, Math.min(end, start + 799));
+  return {
+    ok: true, path: rel(abs), total_lines: lines.length,
+    content: slice.map((l, i) => (lineNumbers ? `L${start + i}: ${l}` : l)).join('\n'),
+  };
+}
+
+// ---------- jobs & procs ----------
+const jobs = new Map();
+function persistJobs() {
+  try { writeJson(join(STATE, 'jobs.json'), [...jobs.values()].map(({ child, ...j }) => j)); } catch {}
+}
+try {
+  for (const j of readJson(join(STATE, 'jobs.json'), [])) {
+    if (j.status === 'running') j.status = 'interrupted';
+    jobs.set(j.id, j);
+  }
+} catch {}
+const procs = new Map();
+function spawnJob(command, cwd, timeoutSec) {
+  const id = randomUUID().slice(0, 8);
+  const child = spawn('/bin/zsh', ['-lc', command], { cwd });
+  const job = { id, command, cwd, status: 'running', started: new Date().toISOString(), stdout: '', stderr: '', exit_code: null };
+  jobs.set(id, job);
+  child.stdout.on('data', (d) => { job.stdout += d; });
+  child.stderr.on('data', (d) => { job.stderr += d; });
+  const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch {} job.status = 'timeout'; }, timeoutSec * 1000);
+  child.on('close', (code) => {
+    clearTimeout(timer);
+    if (job.status === 'running') job.status = code === 0 ? 'done' : 'failed';
+    job.exit_code = code; job.ended = new Date().toISOString(); persistJobs();
+  });
+  job.child = child;
+  persistJobs();
+  return job;
+}
+const TOOL_CMD = {
+  git: ['git'], rg: ['rg'], pytest: ['python3', '-m', 'pytest'],
+  python_check: ['python3', '-m', 'py_compile'], npm_test: ['npm', 'test'],
+  bun_test: ['bun', 'test'], go_test: ['go', 'test'], cargo_check: ['cargo', 'check'],
+  session_sync: ['true'], wt: ['git', 'worktree'],
+};
+function toolCommand(tool, args) {
+  if (tool === 'shell') return (args || []).join(' ');
+  const base = TOOL_CMD[tool];
+  if (!base) throw new Error(`tool not allowlisted: ${tool}`);
+  return [...base, ...(args || [])].map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
+}
+
+// ---------- tool definitions ----------
+const T = (name, description, properties, required = [], readOnly = false) => ({
+  name, description,
+  inputSchema: { type: 'object', properties, required, additionalProperties: true },
+  annotations: { title: name, readOnlyHint: readOnly },
+});
+export const NATIVE_TOOLS = [
+  T('workspace_spec', 'Workspace root, OS, shell, tools and limits.', { include: { type: 'array' }, tree_max_entries: { type: 'integer' }, project: { type: 'string' } }, [], true),
+  T('files_list', 'List files/dirs under a home-relative path.', { path: { type: 'string' }, depth: { type: 'integer' } }, [], true),
+  T('files_glob', 'Glob match paths under home.', { pattern: { type: 'string' }, path: { type: 'string' }, max_results: { type: 'integer' } }, ['pattern'], true),
+  T('files_search', 'Regex search text files.', { pattern: { type: 'string' }, path: { type: 'string' }, glob: { type: 'string' }, max_results: { type: 'integer' }, case_sensitive: { type: 'boolean' }, output_mode: { type: 'string' }, context_lines: { type: 'integer' } }, ['pattern'], true),
+  T('files_search_batch', 'Batch search/glob/outline queries.', { queries: { type: 'array' }, max_total_chars: { type: 'integer' } }, ['queries'], true),
+  T('files_outline', 'Outline symbols/headings with line numbers.', { path: { type: 'string' }, max_symbols: { type: 'integer' } }, ['path'], true),
+  T('files_read', 'Read a text file slice.', { path: { type: 'string' }, symbol: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' }, line_numbers: { type: 'boolean' } }, ['path'], true),
+  T('files_read_batch', 'Read up to 10 file slices.', { items: { type: 'array' }, line_numbers: { type: 'boolean' } }, ['items'], true),
+  T('files_read_image', 'Read an image as base64 content.', { path: { type: 'string' }, question: { type: 'string' }, ocr: { type: 'boolean' } }, ['path'], true),
+  T('files_patch', 'Exact surgical edits, checkpointed.', { path: { type: 'string' }, edits: { type: 'array' }, files: { type: 'array' }, verify: {}, rollback_on_fail: { type: 'boolean' } }),
+  T('files_write', 'Create/overwrite a UTF-8 file, checkpointed.', { path: { type: 'string' }, content: { type: 'string' }, overwrite: { type: 'boolean' } }, ['path', 'content']),
+  T('files_move', 'Move/rename inside home.', { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' } }, ['src', 'dst']),
+  T('files_delete', 'Delete file/dir, checkpointed for files.', { path: { type: 'string' }, allow_empty_dir: { type: 'boolean' }, recursive: { type: 'boolean' } }, ['path']),
+  T('local_http_check', 'Probe a localhost HTTP server.', { port: { type: 'integer' }, path: { type: 'string' }, method: { type: 'string' }, headers: { type: 'object' }, body: {}, timeout_sec: { type: 'integer' } }, ['port']),
+  T('exec_tool', 'Run a short allowlisted tool.', { tool: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['tool']),
+  T('job_submit', 'Submit async command.', { tool: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' }, wait_sec: { type: 'number' } }, ['tool']),
+  T('job_status', 'Poll async job.', { job_id: { type: 'string' }, tail_chars: { type: 'integer' }, wait_sec: { type: 'number' } }, ['job_id'], true),
+  T('job_list', 'List async jobs.', { limit: { type: 'integer' } }, [], true),
+  T('job_cancel', 'Cancel async job.', { job_id: { type: 'string' } }, ['job_id']),
+  T('checkpoints_manage', 'List/diff/restore checkpoints.', { action: { type: 'string' }, cp_id: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
+  T('memory_manage', 'Persistent local memory.', { action: { type: 'string' }, query: { type: 'string' }, title: { type: 'string' }, content: { type: 'string' }, scope: { type: 'string' }, kind: { type: 'string' }, tags: { type: 'array' }, id: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
+  T('collab_board', 'Multi-agent collab board posts.', { action: { type: 'string' }, body: { type: 'string' }, scope: { type: 'string' }, kind: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
+  T('shell_exec', 'Run a short shell command in home.', { command: { type: 'string' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['command']),
+  T('feishu_search', 'Search Feishu messages via lark-cli.', { query: { type: 'string' }, chat_id: { type: 'string' } }, ['query'], true),
+  T('obsidian_search', 'Search Obsidian vault notes.', { query: { type: 'string' }, max_results: { type: 'integer' } }, ['query'], true),
+  T('obsidian_read', 'Read an Obsidian note by vault-relative path.', { path: { type: 'string' } }, ['path'], true),
+  T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
+];
+export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
+
+// ---------- handlers ----------
+export async function nativeCall(name, args = {}) {
+  switch (name) {
+    case 'workspace_spec': {
+      const out = {
+        ok: true, root: HOME, os: platform(), arch: arch(), shell: '/bin/zsh',
+        mode: 'power', engine: 'omnibridge-native', tools: [...NATIVE_NAMES],
+      };
+      if ((args.include || []).includes('tree')) out.tree = walk(HOME, 1).slice(0, args.tree_max_entries || 60);
+      if ((args.include || []).includes('ports')) out.ports = (await shellRun("lsof -nP -iTCP -sTCP:LISTEN | head -30", HOME)).stdout;
+      return out;
+    }
+    case 'files_list': {
+      const abs = jail(args.path || '.');
+      return { ok: true, path: rel(abs), entries: walk(abs, Math.min(args.depth ?? 2, 4)) };
+    }
+    case 'files_glob': {
+      const base = jail(args.path || '.');
+      const re = globToRe(args.pattern);
+      const hits = walk(base, 8).filter((e) => re.test(rel(join(base, e.path))) || re.test(e.path));
+      return { ok: true, matches: hits.slice(0, args.max_results || 200).map((e) => e.path) };
+    }
+    case 'files_search': return searchOne(args);
+    case 'files_search_batch': {
+      const results = [];
+      for (const q of (args.queries || []).slice(0, 8)) {
+        if (q.type === 'glob') results.push(await nativeCall('files_glob', q));
+        else if (q.type === 'outline') results.push(await nativeCall('files_outline', q));
+        else results.push(await searchOne(q));
+      }
+      return { ok: true, results };
+    }
+    case 'files_outline': {
+      const abs = jail(args.path);
+      return { ok: true, path: rel(abs), symbols: outlineOf(abs).slice(0, args.max_symbols || 200) };
+    }
+    case 'files_read': return readSlice(jail(args.path), args.start_line || 1, args.end_line || 200, !!args.line_numbers);
+    case 'files_read_batch': {
+      const items = (args.items || []).slice(0, 10).map((it) =>
+        readSlice(jail(it.path), it.start_line || 1, it.end_line || 120, !!(it.line_numbers ?? args.line_numbers)));
+      return { ok: true, items };
+    }
+    case 'files_read_image': {
+      const abs = jail(args.path);
+      const buf = readFileSync(abs);
+      if (buf.length > 4 * 1024 * 1024) return { ok: false, error: 'image over 4MiB' };
+      const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }[extname(abs).toLowerCase()] || 'application/octet-stream';
+      return { ok: true, path: rel(abs), bytes: buf.length, mime, base64: buf.toString('base64') };
+    }
+    case 'files_write': {
+      const abs = jail(args.path);
+      if (existsSync(abs) && !args.overwrite) return { ok: false, error: 'exists; set overwrite=true' };
+      const cp = checkpoint([args.path], 'files_write');
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, String(args.content ?? ''));
+      return { ok: true, path: rel(abs), bytes: Buffer.byteLength(String(args.content ?? '')), checkpoint: cp };
+    }
+    case 'files_patch': {
+      const batches = args.files || [{ path: args.path, edits: args.edits }];
+      const cp = checkpoint(batches.map((b) => b.path), 'files_patch');
+      const done = [];
+      for (const b of batches) {
+        const abs = jail(b.path);
+        let text = readFileSync(abs, 'utf8');
+        for (const e of b.edits || []) {
+          if (!text.includes(e.target)) return { ok: false, error: `target not found in ${b.path}`, checkpoint: cp };
+          text = e.replace_all ? text.split(e.target).join(e.replacement) : text.replace(e.target, e.replacement);
+        }
+        writeFileSync(abs, text);
+        done.push(rel(abs));
+      }
+      return { ok: true, patched: done, checkpoint: cp };
+    }
+    case 'files_move': {
+      const src = jail(args.src); const dst = jail(args.dst);
+      if (existsSync(dst) && !args.overwrite) return { ok: false, error: 'dst exists' };
+      mkdirSync(dirname(dst), { recursive: true });
+      renameSync(src, dst);
+      return { ok: true, src: rel(src), dst: rel(dst) };
+    }
+    case 'files_delete': {
+      const abs = jail(args.path);
+      const cp = checkpoint([args.path], 'files_delete');
+      rmSync(abs, { recursive: !!args.recursive, force: false });
+      return { ok: true, deleted: rel(abs), checkpoint: cp };
+    }
+    case 'local_http_check': {
+      const url = `http://127.0.0.1:${args.port}${args.path || '/'}`;
+      try {
+        const res = await fetch(url, { method: args.method || 'GET', headers: args.headers || {}, redirect: 'manual', signal: AbortSignal.timeout((args.timeout_sec || 5) * 1000) });
+        return { ok: true, url, status: res.status, body: (await res.text()).slice(0, 4000) };
+      } catch (e) { return { ok: false, url, error: String(e?.message || e) }; }
+    }
+    case 'shell_exec': {
+      const cwd = jail(args.cwd || '.');
+      const r = await shellRun(String(args.command || ''), cwd, Math.min(args.timeout_sec || 20, 30));
+      return { ...r, cwd: rel(cwd) };
+    }
+    case 'exec_tool': {
+      const cwd = jail(args.cwd || '.');
+      return shellRun(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 20, 30));
+    }
+    case 'job_submit': {
+      const cwd = jail(args.cwd || '.');
+      const job = spawnJob(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 300, 600));
+      if (args.wait_sec) await new Promise((r) => setTimeout(r, Math.min(args.wait_sec, 25) * 1000));
+      return jobView(job);
+    }
+    case 'job_status': {
+      const job = jobs.get(args.job_id);
+      if (!job) return { ok: false, error: 'unknown job_id' };
+      if (args.wait_sec && job.status === 'running') await new Promise((r) => setTimeout(r, Math.min(args.wait_sec, 15) * 1000));
+      return jobView(job, args.tail_chars);
+    }
+    case 'job_list': return { ok: true, jobs: [...jobs.values()].slice(-(args.limit || 20)).map((j) => jobView(j, 500)) };
+    case 'job_cancel': {
+      const job = jobs.get(args.job_id);
+      if (!job) return { ok: false, error: 'unknown job_id' };
+      try { job.child.kill('SIGTERM'); } catch {}
+      job.status = 'cancelled';
+      return { ok: true, job_id: job.id, status: job.status };
+    }
+    case 'checkpoints_manage': return checkpoints(args);
+    case 'memory_manage': return memory(args);
+    case 'collab_board': return collab(args);
+    case 'feishu_search': {
+      const r = await run('lark-cli', ['im', '+messages-search', '--query', String(args.query || '')], HOME, 25);
+      return { ok: r.ok, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
+    }
+    case 'obsidian_search': {
+      const vault = join(HOME, 'Obsidian');
+      const r = await run('rg', ['-n', '-i', '--max-count', '3', '-g', '*.md', '--', String(args.query || ''), vault], HOME, 25);
+      const lines = r.stdout.split('\n').filter(Boolean).slice(0, args.max_results || 30).map((l) => l.replace(vault + '/', ''));
+      return { ok: true, matches: lines, count: lines.length };
+    }
+    case 'obsidian_read': return readSlice(join(HOME, 'Obsidian', String(args.path || '')), 1, 400, false);
+    case 'proc_manage': return proc(args);
+    default: return { ok: false, error: `unknown native tool ${name}` };
+  }
+}
+function jobView(job, tail = 8000) {
+  return {
+    ok: true, job_id: job.id, status: job.status, exit_code: job.exit_code,
+    started: job.started, ended: job.ended || null,
+    stdout: job.stdout.slice(-tail), stderr: job.stderr.slice(-tail),
+  };
+}
+async function searchOne(args) {
+  const base = jail(args.path || '.');
+  const rgArgs = ['-n', '--max-count', '5'];
+  if (!args.case_sensitive) rgArgs.push('-i');
+  if (args.glob) rgArgs.push('-g', args.glob);
+  rgArgs.push('--', String(args.pattern), base);
+  const r = await run('rg', rgArgs, HOME, 25);
+  const lines = r.stdout.split('\n').filter(Boolean)
+    .filter((l) => !SECRET_RE.test(l.split(':')[0]))
+    .slice(0, args.max_results || 50)
+    .map((l) => l.replace(HOME + '/', ''));
+  return { ok: true, pattern: args.pattern, matches: lines, count: lines.length };
+}
+function checkpoints(args) {
+  const base = join(STATE, 'checkpoints');
+  if (args.action === 'list') {
+    let ids = [];
+    try { ids = readdirSync(base).sort().reverse().slice(0, args.limit || 20); } catch {}
+    return { ok: true, checkpoints: ids.map((id) => readJson(join(base, id, 'meta.json'), { id })) };
+  }
+  const dir = join(base, String(args.cp_id || ''));
+  const meta = readJson(join(dir, 'meta.json'), null);
+  if (!meta) return { ok: false, error: 'unknown cp_id' };
+  if (args.action === 'diff') {
+    return { ok: true, cp_id: meta.id, files: meta.files.map((f) => {
+      const cur = existsSync(join(HOME, f)) ? readFileSync(join(HOME, f), 'utf8') : null;
+      const old = readFileSync(join(dir, f), 'utf8');
+      return { file: f, changed: cur !== old };
+    }) };
+  }
+  if (args.action === 'restore') {
+    for (const f of meta.files) {
+      const dest = join(HOME, f);
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(join(dir, f), dest);
+    }
+    return { ok: true, restored: meta.files };
+  }
+  return { ok: false, error: `unknown action ${args.action}` };
+}
+function memory(args) {
+  const path = join(STATE, 'memory.json');
+  const data = readJson(path, { items: [] });
+  if (args.action === 'save') {
+    const item = { id: randomUUID().slice(0, 8), title: args.title || '', content: args.content || '', scope: args.scope || 'global', kind: args.kind || 'fact', tags: args.tags || [], at: new Date().toISOString() };
+    data.items.push(item); writeJson(path, data);
+    return { ok: true, item };
+  }
+  if (args.action === 'search' || args.action === 'get') {
+    const q = String(args.query || '').toLowerCase();
+    const hits = data.items.filter((i) => !q || JSON.stringify(i).toLowerCase().includes(q));
+    return { ok: true, items: hits.slice(-(args.limit || 20)) };
+  }
+  if (args.action === 'delete') {
+    data.items = data.items.filter((i) => i.id !== args.id); writeJson(path, data);
+    return { ok: true, deleted: args.id };
+  }
+  if (args.action === 'stats') return { ok: true, count: data.items.length };
+  return { ok: false, error: `unknown action ${args.action}` };
+}
+function collab(args) {
+  const path = join(STATE, 'collab.jsonl');
+  ensureState();
+  if (args.action === 'post') {
+    const post = { id: randomUUID().slice(0, 8), body: args.body || '', scope: args.scope || 'global', kind: args.kind || 'finding', at: new Date().toISOString() };
+    appendFileSync(path, JSON.stringify(post) + '\n');
+    return { ok: true, post };
+  }
+  if (['read', 'resume', 'threads', 'blockers', 'leases'].includes(args.action)) {
+    let lines = [];
+    try { lines = readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch {}
+    if (args.action === 'blockers') lines = lines.filter((l) => l.kind === 'blocked');
+    return { ok: true, posts: lines.slice(-(args.limit || 30)) };
+  }
+  return { ok: true, action: args.action, note: 'lease actions are advisory in native mode' };
+}
+function proc(args) {
+  if (args.action === 'start') {
+    const id = randomUUID().slice(0, 8);
+    const child = spawn('/bin/zsh', ['-lc', String(args.command || '')], { cwd: jail(args.cwd || '.') });
+    const p = { id, label: args.label || '', command: args.command, status: 'running', out: '', child };
+    child.stdout.on('data', (d) => { p.out += d; });
+    child.stderr.on('data', (d) => { p.out += d; });
+    child.on('close', (code) => { p.status = `exited:${code}`; });
+    procs.set(id, p);
+    return { ok: true, proc_id: id, status: p.status };
+  }
+  if (args.action === 'list') return { ok: true, procs: [...procs.values()].map((p) => ({ proc_id: p.id, label: p.label, status: p.status })) };
+  const p = procs.get(args.proc_id);
+  if (!p) return { ok: false, error: 'unknown proc_id' };
+  if (args.action === 'read') {
+    const from = args.cursor || 0;
+    const text = p.out.slice(from, from + (args.max_chars || 16000));
+    return { ok: true, proc_id: p.id, status: p.status, text, cursor: from + text.length };
+  }
+  if (args.action === 'write') { p.child.stdin.write(String(args.input || '')); return { ok: true, proc_id: p.id }; }
+  if (args.action === 'stop') { try { p.child.kill('SIGTERM'); } catch {} p.status = 'stopped'; return { ok: true, proc_id: p.id, status: p.status }; }
+  return { ok: false, error: `unknown action ${args.action}` };
+}
