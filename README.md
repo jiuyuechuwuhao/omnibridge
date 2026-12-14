@@ -63,3 +63,79 @@ macOS-first (zsh, Homebrew paths). Node >= 18, no dependencies.
 ## License
 
 MIT
+
+## The problem
+
+Cloud agents are smart but handless. Two real examples from our own setup:
+
+- **Muse (cloud assistant)** could plan and audit, but had no terminal on the
+  user's Mac, could not read the working tree, and reported progress by
+  driving the Feishu desktop app with computer-use clicks — slow, fragile,
+  and it broke whenever the input box held a draft.
+- **Amazon Quick (AWS Quick)** had folders and a browser, but no native
+  shell, so it could only write documents and ask someone else to relay its
+  reports. It was a design seat, never a coding seat.
+
+Local agents (Codex, Claude Code, Antigravity, WorkBuddy) do not have this
+problem — they already own a terminal. OmniBridge exists only for the cloud
+seats.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Cloud seats
+    M[Muse] -->|HTTPS + Bearer token| T[Tunnel]
+    Q[Amazon Quick] -->|stdio| O
+  end
+  T --> O[OmniBridge<br/>33 tools]
+  O --> F[Files in home dir]
+  O --> S[Shell / jobs / processes]
+  O --> C[Checkpoints / memory / collab<br/>~/.omnibridge]
+  O --> L[lark-cli]
+  L --> H[Feishu chat named<br/>per dispatch]
+```
+
+One server, two transports: stdio for local MCP clients, HTTP for cloud
+clients behind your own tunnel. The Feishu target chat is a call parameter
+(`feishu_report(chat_id, text)`), never hardcoded, so different tasks report
+to different chats and every report returns a `message_id` as proof.
+
+## What changed for the two seats
+
+- Muse now reads seal/registry/git state directly, runs shell commands on
+  the Mac, and reports to Feishu by tool call instead of clicking an app.
+- Amazon Quick became a full coding seat: read code, edit it, run tests,
+  report with evidence — no relay, no webhook.
+
+## Install
+
+```sh
+git clone https://github.com/jiuyuechuwuhao/omnibridge.git
+cd omnibridge
+node test.mjs        # smoke test, no dependencies
+node omnibridge.mjs  # stdio mode for local MCP clients
+```
+
+For a cloud client, run HTTP mode behind a tunnel you control and set a
+Bearer token (see above). Point the client at
+`omnibridge-mcp.example.json` and adjust the path.
+
+Optional: install `lark-cli` for the Feishu tools and keep an Obsidian vault
+at `~/Obsidian` for the notes tools. Everything else works without them.
+
+## Roadmap
+
+- [x] 24 self-implemented tools, no upstream dependency
+- [x] Feishu report/read/search, Obsidian search/read
+- [x] Checkpoints with retention, audit log, job persistence
+- [ ] Per-client tokens and scopes
+- [ ] Linux/Windows shell support
+- [ ] More CLI aggregations, by demand (weekly use or it stays out)
+
+## Contributing
+
+Issues and pull requests are welcome. Please include the client you used,
+the tool that misbehaved, and the audit-log line from
+`~/.omnibridge/audit.jsonl` if you have it. New tools should clear the same
+bar we use internally: used weekly, or it does not go in.
