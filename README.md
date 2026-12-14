@@ -1,6 +1,6 @@
 # OmniBridge
 
-**Cloud agents have brains, not hands.** OmniBridge is a zero-dependency Model Context Protocol (MCP) server that gives cloud-hosted AI assistants—such as **Muse** and **Amazon Quick (AWS Quick)**—direct, guarded access to your Mac's files, terminal, background jobs, checkpoints, memory, and Feishu/Lark reporting.
+**Cloud agents have brains, not hands.** OmniBridge is a zero-dependency Model Context Protocol (MCP) server that gives cloud-hosted AI assistants—such as **Muse** and **AWS Quick**—direct, guarded access to your Mac's files, terminal, background jobs, checkpoints, memory, and Feishu/Lark reporting.
 
 [![Version](https://img.shields.io/badge/version-v2.1.0-blue.svg)](https://github.com/jiuyuechuwuhao/omnibridge/releases/tag/v2.1.0)
 [![Tools](https://img.shields.io/badge/MCP_Tools-33-brightgreen.svg)](#all-33-tools-at-a-glance)
@@ -46,7 +46,7 @@ OmniBridge solves this with **one integrated, zero-dependency MCP server** (`omn
 flowchart LR
   subgraph Cloud["Cloud Seats (No Local Terminal)"]
     M["Muse (Web / Cloud Assistant)"]
-    Q["Amazon Quick (AWS Quick)"]
+    Q["AWS Quick"]
   end
 
   M -->|"HTTPS + Bearer Token"| T["User-Controlled Tunnel"]
@@ -86,7 +86,7 @@ Verified in production across two real cloud-agent seats:
 | Cloud Seat | Before OmniBridge | After OmniBridge |
 | :--- | :--- | :--- |
 | **Muse** (Cloud Assistant) | Could plan and audit, but had no Mac terminal, could not read the working tree, and reported progress by driving the Feishu desktop app via computer-use clicks (slow, fragile, broke when the input box held a draft). | Reads `git_status`, `dispatch_registry`, `seal_status`, and `gate_report` directly; executes shell commands on the Mac; reports to Feishu via `feishu_report` with returned `message_id` proof. |
-| **Amazon Quick** (AWS Quick) | Had folders and a browser, but no native shell—could only write documents and ask another agent or human to relay reports. Strictly a design seat, never a coding seat. | Upgraded to a full coding seat: reads code slices, applies checkpointed `files_patch` edits, runs tests via `shell_exec` / `job_submit`, and reports directly with command evidence—no relay, no webhook. |
+| **AWS Quick** (AWS Quick) | Had folders and a browser, but no native shell—could only write documents and ask another agent or human to relay reports. Strictly a design seat, never a coding seat. | Upgraded to a full coding seat: reads code slices, applies checkpointed `files_patch` edits, runs tests via `shell_exec` / `job_submit`, and reports directly with command evidence—no relay, no webhook. |
 
 ---
 
@@ -175,7 +175,7 @@ Expected output:
 ALL TESTS PASS 33 tools
 ```
 
-### 2. Run in Stdio Mode (Local MCP Clients / Amazon Quick)
+### 2. Run in Stdio Mode (Local MCP Clients / AWS Quick)
 
 ```sh
 node omnibridge.mjs
@@ -246,7 +246,7 @@ Expose `http://127.0.0.1:8790/mcp` through a tunnel you control (e.g., Cloudflar
 
 Issues and pull requests are welcome. When reporting a bug, please include:
 
-1. The MCP client you used (e.g., Muse, Amazon Quick) and transport (`stdio` or `--http`).
+1. The MCP client you used (e.g., Muse, AWS Quick) and transport (`stdio` or `--http`).
 2. The tool name and arguments that misbehaved.
 3. The relevant line(s) from `~/.omnibridge/audit.jsonl` if available.
 
