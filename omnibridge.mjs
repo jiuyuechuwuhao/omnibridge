@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // OmniBridge: one integrated MCP for cloud agents without local tools.
-// 24 self-implemented tools + feishu_report (chat named per dispatch,
-// never hardcoded) + DSH read-only five. No GemBridge dependency.
+// Self-implemented native tools + feishu_report (chat named per dispatch,
+// never hardcoded) + DSH read-only status tools. No GemBridge dependency.
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall } from './native.mjs';
@@ -10,9 +10,12 @@ import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirS
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+const VERSION = '2.3.0';
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
-const LARK_CLI = process.env.OMNIBRIDGE_LARK_CLI || '/opt/homebrew/bin/lark-cli';
+const LARK_CLI = process.env.OMNIBRIDGE_LARK_CLI
+  || ['/opt/homebrew/bin/lark-cli', '/usr/local/bin/lark-cli', join(homedir(), '.local', 'bin', 'lark-cli')].find((p) => existsSync(p))
+  || 'lark-cli';
 
 function loadToken() {
   if (process.env.OMNIBRIDGE_TOKEN) return process.env.OMNIBRIDGE_TOKEN;
@@ -72,6 +75,7 @@ const LOCAL_TOOLS = [
     annotations: { title: 'Gate Report', readOnlyHint: true } },
 ];
 const LOCAL_NAMES = new Set(LOCAL_TOOLS.map((t) => t.name));
+const TOOL_COUNT = NATIVE_TOOLS.length + LOCAL_TOOLS.length;
 
 function run(cmd, args, cwd) {
   return new Promise((resolve) => {
@@ -212,8 +216,8 @@ async function handle(msg) {
       return result(id, {
         protocolVersion: params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: 'omnibridge', version: '2.2.0' },
-        instructions: 'OmniBridge native: 24 self-implemented tools + feishu_report + DSH read-only five. feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.',
+        serverInfo: { name: 'omnibridge', version: VERSION },
+        instructions: `OmniBridge native v${VERSION} (${TOOL_COUNT} tools): local files/shell/jobs/checkpoints + Feishu/GitHub/Office/Document/PDF/Obsidian CLIs + DSH read-only status. feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.`,
       });
     }
     if (method === 'tools/list') {
@@ -253,7 +257,7 @@ if (process.argv.includes('--http')) {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname.endsWith('/health')) {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, name: 'omnibridge', tools: 'upstream+local' }));
+      return res.end(JSON.stringify({ ok: true, name: 'omnibridge', version: VERSION, tool_count: TOOL_COUNT }));
     }
     if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
     if (TOKENS.size && !TOKENS.has(String(req.headers.authorization || '').replace(/^Bearer /, ''))) {

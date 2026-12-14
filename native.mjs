@@ -11,6 +11,26 @@ import { randomUUID } from 'node:crypto';
 
 const HOME = homedir();
 const STATE = join(HOME, '.omnibridge');
+const EXTRA_BIN_DIRS = [
+  join(HOME, '.local', 'bin'),
+  join(HOME, '.npm-global', 'bin'),
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+];
+const EXEC_ENV = {
+  ...process.env,
+  PATH: [...new Set([...EXTRA_BIN_DIRS, ...(process.env.PATH || '').split(':')].filter(Boolean))].join(':'),
+};
+function resolveBin(name, envKey) {
+  if (envKey && process.env[envKey]) return process.env[envKey];
+  for (const dir of EXTRA_BIN_DIRS) {
+    const candidate = join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return name;
+}
 const SKIP = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next']);
 const SECRET_RE = /(^|\/)(\.env[^/]*|.*\.pem|.*\.key|id_rsa[^/]*|credentials[^/]*|.*secret[^/]*)$/i;
 
@@ -33,9 +53,9 @@ function writeJson(path, data) {
 }
 function run(cmd, args, cwd, timeoutSec = 20) {
   return new Promise((res) => {
-    execFile(cmd, args, { cwd, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
+    execFile(cmd, args, { cwd, env: EXEC_ENV, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => res({
-        ok: !err, exit_code: err?.code ?? 0,
+        ok: !err, exit_code: typeof err?.code === 'number' ? err.code : (err ? 1 : 0),
         stdout: String(stdout || ''), stderr: String(stderr || ''),
       }));
   });
@@ -43,7 +63,7 @@ function run(cmd, args, cwd, timeoutSec = 20) {
 function shellRun(command, cwd, timeoutSec = 20) {
   return new Promise((res) => {
     const t0 = Date.now();
-    execFile('/bin/zsh', ['-lc', command], { cwd, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
+    execFile('/bin/zsh', ['-lc', command], { cwd, env: EXEC_ENV, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => res({
         ok: !err, exit_code: typeof err?.code === 'number' ? err.code : (err ? 1 : 0),
         elapsed_sec: Math.round((Date.now() - t0) / 10) / 100,
@@ -146,7 +166,7 @@ try {
 const procs = new Map();
 function spawnJob(command, cwd, timeoutSec) {
   const id = randomUUID().slice(0, 8);
-  const child = spawn('/bin/zsh', ['-lc', command], { cwd });
+  const child = spawn('/bin/zsh', ['-lc', command], { cwd, env: EXEC_ENV });
   const job = { id, command, cwd, status: 'running', started: new Date().toISOString(), stdout: '', stderr: '', exit_code: null };
   jobs.set(id, job);
   child.stdout.on('data', (d) => { job.stdout += d; });
@@ -208,6 +228,11 @@ export const NATIVE_TOOLS = [
   T('obsidian_search', 'Search Obsidian vault notes.', { query: { type: 'string' }, max_results: { type: 'integer' } }, ['query'], true),
   T('obsidian_read', 'Read an Obsidian note by vault-relative path.', { path: { type: 'string' } }, ['path'], true),
   T('obsidian_cli', 'Run Obsidian CLI: read/search/create/append/property/backlinks/tasks/tags and dev:screenshot/dev:dom/dev:errors for render verification. Requires Obsidian open.', { command: { type: 'string' }, args: { type: 'array' } }, ['command']),
+  T('feishu_cli', 'Run lark-cli across Feishu/Lark domains (docs, wiki, drive, base, task, calendar, markdown, sheets, slides, minutes, note, im, schema, contact).', { domain: { type: 'string' }, args: { type: 'array' }, as_user: { type: 'boolean' }, timeout_sec: { type: 'integer' } }, ['domain']),
+  T('gh_cli', 'Run GitHub CLI (gh) for repo, PR, issue, release, workflow, and status operations.', { command: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['command']),
+  T('office_cli', 'Create, inspect, query, validate, and edit .pptx/.docx/.xlsx via officecli. Writes are checkpointed.', { command: { type: 'string' }, file: { type: 'string' }, args: { type: 'array' }, json: { type: 'boolean' }, timeout_sec: { type: 'integer' } }, ['command']),
+  T('doc_convert', 'Convert documents via pandoc (Markdown/DOCX/PPTX/HTML/LaTeX) or soffice_pdf (headless LibreOffice to PDF).', { engine: { type: 'string', enum: ['pandoc', 'soffice_pdf'] }, input: { type: 'string' }, output: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['engine', 'input']),
+  T('pdf_tool', 'Extract text/metadata/images or render pages from PDF/documents via liteparse, pdftotext, pdftoppm, pdfinfo, or mutool.', { action: { type: 'string', enum: ['liteparse_parse', 'liteparse_screenshot', 'pdftotext', 'pdftoppm', 'pdfinfo', 'mutool'] }, file: { type: 'string' }, output: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['action', 'file']),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -338,7 +363,7 @@ export async function nativeCall(name, args = {}) {
     case 'memory_manage': return memory(args);
     case 'collab_board': return collab(args);
     case 'feishu_search': {
-      const r = await run('lark-cli', ['im', '+messages-search', '--query', String(args.query || '')], HOME, 25);
+      const r = await run(resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI'), ['im', '+messages-search', '--query', String(args.query || '')], HOME, 25);
       return { ok: r.ok, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
     }
     case 'obsidian_search': {
@@ -355,6 +380,112 @@ export async function nativeCall(name, args = {}) {
       const cliArgs = [cmd, ...(args.args || []).map(String)];
       const r = await run('/Applications/Obsidian.app/Contents/MacOS/obsidian-cli', cliArgs, HOME, 30);
       return { ok: r.ok, stdout: r.stdout.slice(0, 8000), stderr: r.stderr.slice(0, 1000) };
+    }
+    case 'feishu_cli': {
+      const allowed = ['docs', 'wiki', 'drive', 'base', 'task', 'calendar', 'markdown', 'sheets', 'slides', 'minutes', 'note', 'im', 'schema', 'contact'];
+      const domain = String(args.domain || '');
+      if (!allowed.includes(domain)) return { ok: false, error: `feishu_cli domain not allowed: ${domain}`, allowed };
+      const extraArgs = (args.args || []).map(String);
+      if (args.as_user === true && !extraArgs.includes('--as')) extraArgs.push('--as', 'user');
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 90);
+      const r = await run(resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI'), [domain, ...extraArgs], HOME, timeoutSec);
+      return { ok: r.ok, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'gh_cli': {
+      const allowed = ['repo', 'pr', 'issue', 'release', 'run', 'workflow', 'api', 'status', 'search', 'auth'];
+      const cmd = String(args.command || '');
+      if (!allowed.includes(cmd)) return { ok: false, error: `gh_cli command not allowed: ${cmd}`, allowed };
+      const cliArgs = (args.args || []).map(String);
+      if (cmd === 'auth' && cliArgs[0] !== 'status') return { ok: false, error: 'gh_cli auth only allows status' };
+      if (cmd === 'repo' && cliArgs[0] === 'delete') return { ok: false, error: 'gh_cli repo delete is forbidden' };
+      const cwd = jail(args.cwd || '.');
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 90);
+      const r = await run(resolveBin('gh'), [cmd, ...cliArgs], cwd, timeoutSec);
+      return { ok: r.ok, exit_code: r.exit_code, cwd: rel(cwd), stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'office_cli': {
+      const allowed = ['create', 'open', 'close', 'save', 'view', 'get', 'query', 'set', 'add', 'remove', 'move', 'swap', 'validate', 'batch', 'dump', 'import', 'raw', 'raw-set', 'add-part', 'help'];
+      const writeCmds = new Set(['set', 'add', 'remove', 'move', 'swap', 'batch', 'import', 'raw-set', 'add-part', 'save']);
+      const cmd = String(args.command || '');
+      if (!allowed.includes(cmd)) return { ok: false, error: `office_cli command not allowed: ${cmd}`, allowed };
+      let absFile = null;
+      let cp = null;
+      if (args.file) {
+        absFile = jail(args.file);
+        if (SECRET_RE.test(absFile)) return { ok: false, error: 'secret-like file refused' };
+        if (writeCmds.has(cmd) && existsSync(absFile)) cp = checkpoint([args.file], 'office_cli');
+      }
+      const extraArgs = (args.args || []).map(String);
+      const cliArgs = [cmd, ...(absFile ? [absFile] : []), ...extraArgs];
+      if (cmd !== 'help' && args.json !== false && !extraArgs.includes('--json')) cliArgs.push('--json');
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 45, 1), 120);
+      const r = await run(resolveBin('officecli'), cliArgs, absFile ? dirname(absFile) : HOME, timeoutSec);
+      return { ok: r.ok, exit_code: r.exit_code, ...(cp ? { checkpoint: cp } : {}), stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'doc_convert': {
+      const engine = String(args.engine || '');
+      if (!['pandoc', 'soffice_pdf'].includes(engine)) return { ok: false, error: `unsupported doc_convert engine: ${engine}` };
+      const absInput = jail(args.input);
+      if (!existsSync(absInput)) return { ok: false, error: `input not found: ${args.input}` };
+      if (SECRET_RE.test(absInput)) return { ok: false, error: 'secret-like file refused' };
+      const extraArgs = (args.args || []).map(String);
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 60, 1), 180);
+      if (engine === 'pandoc') {
+        const absOut = args.output ? jail(args.output) : null;
+        if (absOut) {
+          if (SECRET_RE.test(absOut)) return { ok: false, error: 'secret-like file refused' };
+          mkdirSync(dirname(absOut), { recursive: true });
+        }
+        const cliArgs = [
+          absInput,
+          ...(args.from ? ['-f', String(args.from)] : []),
+          ...(args.to ? ['-t', String(args.to)] : []),
+          ...(absOut ? ['-o', absOut] : []),
+          ...extraArgs,
+        ];
+        const r = await run(resolveBin('pandoc'), cliArgs, dirname(absInput), timeoutSec);
+        return { ok: r.ok, exit_code: r.exit_code, engine, input: rel(absInput), output: absOut ? rel(absOut) : null, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+      }
+      const outDir = args.output ? jail(args.output) : dirname(absInput);
+      mkdirSync(outDir, { recursive: true });
+      const r = await run(resolveBin('soffice'), ['--headless', '--convert-to', 'pdf', '--outdir', outDir, absInput], dirname(absInput), timeoutSec);
+      const outPdf = join(outDir, basename(absInput, extname(absInput)) + '.pdf');
+      return { ok: r.ok, exit_code: r.exit_code, engine, input: rel(absInput), output: rel(outPdf), stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'pdf_tool': {
+      const allowed = ['liteparse_parse', 'liteparse_screenshot', 'pdftotext', 'pdftoppm', 'pdfinfo', 'mutool'];
+      const action = String(args.action || '');
+      if (!allowed.includes(action)) return { ok: false, error: `pdf_tool action not allowed: ${action}`, allowed };
+      const absFile = jail(args.file);
+      if (!existsSync(absFile)) return { ok: false, error: `file not found: ${args.file}` };
+      if (SECRET_RE.test(absFile)) return { ok: false, error: 'secret-like file refused' };
+      const absOut = args.output ? jail(args.output) : null;
+      if (absOut && SECRET_RE.test(absOut)) return { ok: false, error: 'secret-like file refused' };
+      const extraArgs = (args.args || []).map(String);
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 60, 1), 180);
+      let r;
+      if (action === 'liteparse_parse') {
+        r = await run(resolveBin('liteparse'), ['parse', ...extraArgs, absFile], dirname(absFile), timeoutSec);
+      } else if (action === 'liteparse_screenshot') {
+        if (absOut) mkdirSync(absOut, { recursive: true });
+        r = await run(resolveBin('liteparse'), ['screenshot', ...extraArgs, ...(absOut ? ['-o', absOut] : []), absFile], dirname(absFile), timeoutSec);
+      } else if (action === 'pdftotext') {
+        if (absOut) mkdirSync(dirname(absOut), { recursive: true });
+        r = await run(resolveBin('pdftotext'), [...extraArgs, absFile, absOut || '-'], dirname(absFile), timeoutSec);
+      } else if (action === 'pdftoppm') {
+        if (!absOut) return { ok: false, error: 'pdftoppm requires output prefix' };
+        mkdirSync(dirname(absOut), { recursive: true });
+        r = await run(resolveBin('pdftoppm'), [...extraArgs, absFile, absOut], dirname(absFile), timeoutSec);
+      } else if (action === 'pdfinfo') {
+        r = await run(resolveBin('pdfinfo'), [...extraArgs, absFile], dirname(absFile), timeoutSec);
+      } else {
+        const sub = extraArgs[0];
+        if (!['info', 'draw', 'extract', 'show', 'pages'].includes(sub)) {
+          return { ok: false, error: `mutool subcommand not allowed: ${sub}` };
+        }
+        r = await run(resolveBin('mutool'), [...extraArgs, absFile], dirname(absFile), timeoutSec);
+      }
+      return { ok: r.ok, exit_code: r.exit_code, action, file: rel(absFile), output: absOut ? rel(absOut) : null, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
     }
     case 'proc_manage': return proc(args);
     default: return { ok: false, error: `unknown native tool ${name}` };
@@ -446,7 +577,7 @@ function collab(args) {
 function proc(args) {
   if (args.action === 'start') {
     const id = randomUUID().slice(0, 8);
-    const child = spawn('/bin/zsh', ['-lc', String(args.command || '')], { cwd: jail(args.cwd || '.') });
+    const child = spawn('/bin/zsh', ['-lc', String(args.command || '')], { cwd: jail(args.cwd || '.'), env: EXEC_ENV });
     const p = { id, label: args.label || '', command: args.command, status: 'running', out: '', child };
     child.stdout.on('data', (d) => { p.out += d; });
     child.stderr.on('data', (d) => { p.out += d; });

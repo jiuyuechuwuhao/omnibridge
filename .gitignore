@@ -1,3 +1,5 @@
 node_modules/
 *.log
 .omnibridge/
+omnibridge-mcp.json
+.DS_Store

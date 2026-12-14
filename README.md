@@ -8,7 +8,7 @@ collab board, and report to a Feishu/Lark chat named per dispatch.
 Local agents that already have a terminal do not need this. OmniBridge is for
 cloud seats (web agents, hosted assistants) that must act on your machine.
 
-## Tools (34)
+## Tools (39)
 
 - Files: `workspace_spec`, `files_list`, `files_glob`, `files_search`,
   `files_search_batch`, `files_outline`, `files_read`, `files_read_batch`,
@@ -17,8 +17,12 @@ cloud seats (web agents, hosted assistants) that must act on your machine.
   `job_cancel`, `proc_manage`, `local_http_check`
 - State: `checkpoints_manage`, `memory_manage`, `collab_board`
   (stored under `~/.omnibridge/`)
-- Feishu/Lark: `feishu_report(chat_id, text)`, `feishu_read`, `feishu_search`
-  (via the `lark-cli` command; target chat is a call parameter, never hardcoded)
+- Feishu/Lark: `feishu_report(chat_id, text)`, `feishu_read`, `feishu_search`,
+  `feishu_cli` (docs, wiki, drive, base, task, calendar, markdown, sheets, slides, minutes, note, im)
+- GitHub: `gh_cli` (repo, pr, issue, release, run, workflow, api, status, search, auth status)
+- Office & Docs: `office_cli` (`.pptx`/`.docx`/`.xlsx` create/query/edit/batch/validate, checkpointed),
+  `doc_convert` (`pandoc` + headless LibreOffice `soffice` to PDF)
+- PDF: `pdf_tool` (`liteparse_parse`, `liteparse_screenshot`, `pdftotext`, `pdftoppm`, `pdfinfo`, `mutool`)
 - Notes: `obsidian_search`, `obsidian_read`, `obsidian_cli` (write/property/render screenshot+DOM verification)
 - Project status (read-only): `git_status`, `dispatch_registry`,
   `seal_status`, `gate_report`
@@ -88,7 +92,7 @@ flowchart LR
     M[Muse] -->|HTTPS + Bearer token| T[Tunnel]
     Q[Amazon Quick] -->|stdio| O
   end
-  T --> O[OmniBridge<br/>34 tools]
+  T --> O[OmniBridge<br/>39 tools]
   O --> F[Files in home dir]
   O --> S[Shell / jobs / processes]
   O --> C[Checkpoints / memory / collab<br/>~/.omnibridge]
@@ -121,8 +125,15 @@ For a cloud client, run HTTP mode behind a tunnel you control and set a
 Bearer token (see above). Point the client at
 `omnibridge-mcp.example.json` and adjust the path.
 
-Optional: install `lark-cli` for the Feishu tools and keep an Obsidian vault
-at `~/Obsidian` for the notes tools. Everything else works without them.
+Optional: install `lark-cli` for the Feishu tools, `gh` for `gh_cli`, `officecli` for `office_cli`, `pandoc` / LibreOffice (`soffice`) for `doc_convert`, `liteparse` / Poppler (`pdftotext`, `pdftoppm`, `pdfinfo`) / `mutool` for `pdf_tool`, and keep an Obsidian vault at `~/Obsidian` for the notes tools. Everything else works without them.
+
+## Sync Local & GitHub
+
+Run tests, push to `origin/main`, and reload the macOS LaunchAgent in one step:
+
+```sh
+npm run sync -- "chore: sync update"
+```
 
 ## Roadmap
 
