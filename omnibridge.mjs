@@ -212,7 +212,7 @@ async function handle(msg) {
       return result(id, {
         protocolVersion: params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: 'omnibridge', version: '2.1.0' },
+        serverInfo: { name: 'omnibridge', version: '2.2.0' },
         instructions: 'OmniBridge native: 24 self-implemented tools + feishu_report + DSH read-only five. feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.',
       });
     }
