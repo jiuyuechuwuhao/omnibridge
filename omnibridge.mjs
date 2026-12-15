@@ -8,9 +8,9 @@ import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall, EXEC_ENV, resolveBin } from './
 import { execFile } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
-const VERSION = '2.3.1';
+const VERSION = '2.4.0';
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
 const LARK_CLI = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
@@ -85,6 +85,29 @@ const LOCAL_TOOLS = [
   { name: 'gate_report', description: 'Read the highest-round validation.json under a job rework-rounds directory. Read-only gate verdict.',
     inputSchema: { type: 'object', properties: { job_dir: { type: 'string', description: 'Job directory containing rework-rounds/round-N/validation.json' } }, required: ['job_dir'], additionalProperties: false },
     annotations: { title: 'Gate Report', readOnlyHint: true } },
+  { name: 'batch_call', description: 'Execute up to 20 tool calls in a single MCP request (serial by default, or parallel: true) to avoid per-call round-trip latency.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        calls: {
+          type: 'array',
+          description: 'Array of { name, arguments } tool calls (max 20; nested batch_call is forbidden).',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              arguments: { type: 'object' },
+            },
+            required: ['name'],
+          },
+        },
+        parallel: { type: 'boolean', description: 'Run all calls concurrently via Promise.all.' },
+        stop_on_error: { type: 'boolean', description: 'Stop serial execution on first error.' },
+      },
+      required: ['calls'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Batch Call', readOnlyHint: false } },
 ];
 const LOCAL_NAMES = new Set(LOCAL_TOOLS.map((t) => t.name));
 const TOOL_COUNT = NATIVE_TOOLS.length + LOCAL_TOOLS.length;
@@ -96,6 +119,26 @@ function run(cmd, args, cwd) {
   });
 }
 
+function resolveHomePath(p) {
+  const s = String(p || '.');
+  return s.startsWith('~/') ? resolve(homedir(), s.slice(2)) : resolve(homedir(), s);
+}
+async function dispatchTool(name, args = {}) {
+  let r;
+  if (LOCAL_NAMES.has(name)) {
+    r = await localCall(name, args);
+  } else if (NATIVE_NAMES.has(name)) {
+    r = await nativeCall(name, args);
+    if (name === 'workspace_spec' && Array.isArray(r.tools)) {
+      r.tools = [...NATIVE_NAMES, ...LOCAL_NAMES];
+    }
+  } else {
+    r = { ok: false, error: `unknown tool ${name}` };
+  }
+  audit(name, r.ok !== false);
+  return r;
+}
+
 async function localCall(name, args) {
   if (name === 'feishu_report') {
     const chatId = String(args?.chat_id || DEFAULT_FEISHU_CHAT_ID || '').trim();
@@ -105,7 +148,7 @@ async function localCall(name, args) {
     return feishuReport(chatId, text, { as: args?.as, markdown: args?.markdown });
   }
   if (name === 'git_status') {
-    const repo = String(args?.repo || '');
+    const repo = resolveHomePath(args?.repo || '.');
     const [branch, head, status, log] = await Promise.all([
       run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repo),
       run('git', ['rev-parse', '--short', 'HEAD'], repo),
@@ -177,7 +220,7 @@ async function localCall(name, args) {
     } catch (e) { return { ok: false, path, error: String(e?.message || e) }; }
   }
   if (name === 'gate_report') {
-    const base = join(String(args?.job_dir || ''), 'rework-rounds');
+    const base = join(resolveHomePath(args?.job_dir || ''), 'rework-rounds');
     try {
       const rounds = readdirSync(base).filter((d) => /^round-\d+$/.test(d))
         .sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)));
@@ -186,6 +229,35 @@ async function localCall(name, args) {
       const file = join(base, top, 'validation.json');
       return { ok: true, round: top, file, mtime: statSync(file).mtime.toISOString(), validation: JSON.parse(readFileSync(file, 'utf8')) };
     } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+  }
+  if (name === 'batch_call') {
+    const calls = Array.isArray(args?.calls) ? args.calls : [];
+    if (!calls.length) return { ok: false, error: 'calls array is required and non-empty' };
+    if (calls.length > 20) return { ok: false, error: 'batch_call supports at most 20 calls per batch' };
+    for (const c of calls) {
+      if (c?.name === 'batch_call') return { ok: false, error: 'nested batch_call is forbidden' };
+    }
+    const runOne = async (c, index) => {
+      try {
+        const res = await dispatchTool(String(c?.name || ''), c?.arguments || {});
+        return { index, name: c?.name, ok: res?.ok !== false, result: res };
+      } catch (e) {
+        return { index, name: c?.name, ok: false, result: { ok: false, error: String(e?.message || e) } };
+      }
+    };
+    let results;
+    if (args?.parallel) {
+      results = await Promise.all(calls.map((c, i) => runOne(c, i)));
+    } else {
+      results = [];
+      for (let i = 0; i < calls.length; i++) {
+        const item = await runOne(calls[i], i);
+        results.push(item);
+        if (args?.stop_on_error && !item.ok) break;
+      }
+    }
+    const failed = results.filter((r) => !r.ok).length;
+    return { ok: failed === 0, count: results.length, failed, results };
   }
   return { ok: false, error: `unknown local tool ${name}` };
 }
@@ -259,15 +331,8 @@ async function handle(msg) {
       upstream(msg).catch(() => {});
       return;
     }
-    if (method === 'tools/call' && LOCAL_NAMES.has(params?.name)) {
-      const r = await localCall(params.name, params?.arguments || {}); audit(params.name, r.ok !== false);
-      return toolText(id, JSON.stringify(r), r.ok === false);
-    }
-    if (method === 'tools/call' && NATIVE_NAMES.has(params?.name)) {
-      const r = await nativeCall(params.name, params?.arguments || {}); audit(params.name, r.ok !== false);
-      if (params.name === 'workspace_spec' && Array.isArray(r.tools)) {
-        r.tools = [...NATIVE_NAMES, ...LOCAL_NAMES];
-      }
+    if (method === 'tools/call' && (LOCAL_NAMES.has(params?.name) || NATIVE_NAMES.has(params?.name))) {
+      const r = await dispatchTool(params.name, params?.arguments || {});
       return toolText(id, JSON.stringify(r), r.ok === false);
     }
     if (method === 'initialize') {
@@ -275,7 +340,7 @@ async function handle(msg) {
         protocolVersion: params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'omnibridge', version: VERSION },
-        instructions: `OmniBridge native v${VERSION} (${TOOL_COUNT} tools): local files/shell/jobs/checkpoints + Feishu/GitHub/Office/Document/PDF/Obsidian CLIs + DSH read-only status. feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.`,
+        instructions: `OmniBridge native v${VERSION} (${TOOL_COUNT} tools): files/CLI paths are home-relative (obsidian_* are vault-relative under ~/Obsidian); shell_exec supports up to 300s and inherits macOS proxy (use job_submit for >300s tasks); batch_call merges up to 20 calls; feishu_report(chat_id, text) target chat is named per dispatch, never hardcoded.`,
       });
     }
     if (method === 'tools/list') {
@@ -311,7 +376,7 @@ rl?.on('line', (line) => {
 
 if (process.argv.includes('--http')) {
   const port = Number(process.env.OMNIBRIDGE_HTTP_PORT) || 8790;
-  createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname.endsWith('/health')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -336,5 +401,9 @@ if (process.argv.includes('--http')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(out.length === 1 ? out[0] : out));
     });
-  }).listen(port, '127.0.0.1', () => console.error(`omnibridge http on 127.0.0.1:${port}`));
+  });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 360_000;
+  server.listen(port, '127.0.0.1', () => console.error(`omnibridge http on 127.0.0.1:${port}`));
 }

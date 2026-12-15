@@ -1,13 +1,13 @@
 // OmniBridge native tools: self-implemented replacements for the 24
 // GemBridge-passthrough tools. Same names, compatible parameters.
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import {
   readFileSync, writeFileSync, existsSync, readdirSync, statSync,
   mkdirSync, renameSync, rmSync, rmdirSync, copyFileSync, appendFileSync,
 } from 'node:fs';
 import { homedir, platform, arch } from 'node:os';
 import { join, resolve, relative, dirname, basename, extname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 
 const HOME = homedir();
 const STATE = join(HOME, '.omnibridge');
@@ -19,8 +19,40 @@ const EXTRA_BIN_DIRS = [
   '/usr/bin',
   '/bin',
 ];
+const DEFAULT_NO_PROXY = [
+  'localhost', '127.0.0.1', '::1', '.local',
+  'feishu.cn', 'open.feishu.cn', 'accounts.feishu.cn',
+];
+function detectMacProxyEnv() {
+  const out = {};
+  const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
+  const mergedNoProxy = [...new Set([...existingNoProxy.split(',').map((s) => s.trim()).filter(Boolean), ...DEFAULT_NO_PROXY])].join(',');
+  out.NO_PROXY = mergedNoProxy;
+  out.no_proxy = mergedNoProxy;
+  if (platform() !== 'darwin') return out;
+  const hasExplicit = process.env.http_proxy || process.env.https_proxy || process.env.HTTP_PROXY || process.env.HTTPS_PROXY;
+  if (hasExplicit) return out;
+  try {
+    const raw = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000 });
+    const val = (k) => raw.match(new RegExp(`^\\s*${k}\\s*:\\s*(.+)$`, 'm'))?.[1]?.trim() || '';
+    if (val('HTTPEnable') === '1' && val('HTTPProxy') && val('HTTPPort')) {
+      const u = `http://${val('HTTPProxy')}:${val('HTTPPort')}`;
+      out.http_proxy = u; out.HTTP_PROXY = u;
+    }
+    if (val('HTTPSEnable') === '1' && val('HTTPSProxy') && val('HTTPSPort')) {
+      const u = `http://${val('HTTPSProxy')}:${val('HTTPSPort')}`;
+      out.https_proxy = u; out.HTTPS_PROXY = u;
+    }
+    if (val('SOCKSEnable') === '1' && val('SOCKSProxy') && val('SOCKSPort')) {
+      const u = `socks5://${val('SOCKSProxy')}:${val('SOCKSPort')}`;
+      out.all_proxy = u; out.ALL_PROXY = u;
+    }
+  } catch {}
+  return out;
+}
 export const EXEC_ENV = {
   ...process.env,
+  ...detectMacProxyEnv(),
   PATH: [...new Set([...EXTRA_BIN_DIRS, ...(process.env.PATH || '').split(':')].filter(Boolean))].join(':'),
 };
 export function resolveBin(name, envKey) {
@@ -60,13 +92,15 @@ function run(cmd, args, cwd, timeoutSec = 20) {
       }));
   });
 }
-function shellRun(command, cwd, timeoutSec = 20) {
+function shellRun(command, cwd, timeoutSec = 30) {
   return new Promise((res) => {
     const t0 = Date.now();
     execFile('/bin/zsh', ['-lc', command], { cwd, env: EXEC_ENV, timeout: timeoutSec * 1000, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout, stderr) => res({
         ok: !err, exit_code: typeof err?.code === 'number' ? err.code : (err ? 1 : 0),
         elapsed_sec: Math.round((Date.now() - t0) / 10) / 100,
+        timeout_sec: timeoutSec,
+        timed_out: Boolean(err?.killed),
         stdout: String(stdout || ''), stderr: String(stderr || ''),
       }));
   });
@@ -97,18 +131,47 @@ function checkpoint(paths, label) {
 }
 
 // ---------- file walking ----------
-function walk(dir, depth, out = []) {
+function walk(dir, depth, out = [], withMeta = false) {
   if (depth < 0) return out;
   let entries = [];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
     if (SKIP.has(e.name)) continue;
     const abs = join(dir, e.name);
-    out.push({ path: rel(abs), type: e.isDirectory() ? 'dir' : 'file' });
-    if (e.isDirectory() && depth > 0) walk(abs, depth - 1, out);
+    const item = { path: rel(abs), type: e.isDirectory() ? 'dir' : 'file' };
+    if (withMeta) {
+      try {
+        const st = statSync(abs);
+        item.size = e.isDirectory() ? null : st.size;
+        item.mtime = st.mtime.toISOString();
+      } catch {
+        item.size = null;
+        item.mtime = null;
+      }
+    }
+    out.push(item);
+    if (e.isDirectory() && depth > 0) walk(abs, depth - 1, out, withMeta);
     if (out.length > 5000) return out;
   }
   return out;
+}
+function resolveObsidianPath(p) {
+  const vault = join(HOME, 'Obsidian');
+  let s = String(p || '').replace(/^~\//, '');
+  if (s.startsWith('Obsidian/')) s = s.slice('Obsidian/'.length);
+  const abs = resolve(vault, s);
+  if (abs !== vault && !abs.startsWith(vault + '/')) throw new Error(`obsidian path outside vault: ${p}`);
+  if (SECRET_RE.test(abs)) throw new Error('secret-like file refused');
+  return { vault, abs };
+}
+function fileMeta(abs) {
+  const buf = readFileSync(abs);
+  const st = statSync(abs);
+  return {
+    bytes: st.size,
+    mtime: st.mtime.toISOString(),
+    sha256: createHash('sha256').update(buf).digest('hex'),
+  };
 }
 function globToRe(glob) {
   let re = '';
@@ -216,17 +279,19 @@ export const NATIVE_TOOLS = [
   T('files_delete', 'Delete file/dir, checkpointed for files.', { path: { type: 'string' }, allow_empty_dir: { type: 'boolean' }, recursive: { type: 'boolean' } }, ['path']),
   T('local_http_check', 'Probe a localhost HTTP server.', { port: { type: 'integer' }, path: { type: 'string' }, method: { type: 'string' }, headers: { type: 'object' }, body: {}, timeout_sec: { type: 'integer' } }, ['port']),
   T('exec_tool', 'Run a short allowlisted tool.', { tool: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['tool']),
-  T('job_submit', 'Submit async command.', { tool: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' }, wait_sec: { type: 'number' } }, ['tool']),
+  T('job_submit', 'Submit async long-running job (timeout default 300s, max 1800s). Allowed tools: shell, git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, wt. Example: { tool: "shell", args: ["yt-dlp ..."], timeout_sec: 600, wait_sec: 2 } or pass command="..." directly; poll via job_status(job_id) and view history via job_list().', { tool: { type: 'string' }, args: { type: 'array' }, command: { type: 'string' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' }, wait_sec: { type: 'number' } }, []),
   T('job_status', 'Poll async job.', { job_id: { type: 'string' }, tail_chars: { type: 'integer' }, wait_sec: { type: 'number' } }, ['job_id'], true),
   T('job_list', 'List async jobs.', { limit: { type: 'integer' } }, [], true),
   T('job_cancel', 'Cancel async job.', { job_id: { type: 'string' } }, ['job_id']),
   T('checkpoints_manage', 'List/diff/restore checkpoints.', { action: { type: 'string' }, cp_id: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
   T('memory_manage', 'Persistent local memory.', { action: { type: 'string' }, query: { type: 'string' }, title: { type: 'string' }, content: { type: 'string' }, scope: { type: 'string' }, kind: { type: 'string' }, tags: { type: 'array' }, id: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
   T('collab_board', 'Multi-agent collab board posts.', { action: { type: 'string' }, body: { type: 'string' }, scope: { type: 'string' }, kind: { type: 'string' }, limit: { type: 'integer' } }, ['action']),
-  T('shell_exec', 'Run a short shell command in home.', { command: { type: 'string' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['command']),
-  T('feishu_search', 'Search Feishu messages via lark-cli.', { query: { type: 'string' }, chat_id: { type: 'string' } }, ['query'], true),
+  T('shell_exec', 'Run a shell command in home (timeout_sec default 30, max 300; use job_submit for >300s tasks; inherits macOS system proxy).', { command: { type: 'string' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['command']),
+  T('feishu_search', 'Search Feishu messages via lark-cli (requires search:message scope; if missing scope and chat_id is given, auto-falls back to filtering latest 50 messages in that chat).', { query: { type: 'string' }, chat_id: { type: 'string' } }, ['query'], true),
   T('obsidian_search', 'Search Obsidian vault notes.', { query: { type: 'string' }, max_results: { type: 'integer' } }, ['query'], true),
-  T('obsidian_read', 'Read an Obsidian note by vault-relative path.', { path: { type: 'string' } }, ['path'], true),
+  T('obsidian_read', 'Read an Obsidian note by vault-relative path, returning content plus bytes, mtime, sha256, and slice metadata.', { path: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' }, line_numbers: { type: 'boolean' } }, ['path'], true),
+  T('obsidian_write', 'Create, overwrite, or append an Obsidian note by vault-relative path (checkpointed; returns bytes, mtime, sha256).', { path: { type: 'string' }, content: { type: 'string' }, overwrite: { type: 'boolean' }, append: { type: 'boolean' } }, ['path', 'content']),
+  T('obsidian_patch', 'Surgical edits on an Obsidian note by vault-relative path (checkpointed; auto-rolls back on miss; returns bytes, mtime, sha256).', { path: { type: 'string' }, edits: { type: 'array' } }, ['path', 'edits']),
   T('obsidian_cli', 'Run Obsidian CLI: read/search/create/append/property/backlinks/tasks/tags and dev:screenshot/dev:dom/dev:errors for render verification. Requires Obsidian open.', { command: { type: 'string' }, args: { type: 'array' } }, ['command']),
   T('feishu_cli', 'Run lark-cli across Feishu/Lark domains (docs, wiki, drive, base, task, calendar, markdown, sheets, slides, minutes, note, im, schema, contact).', { domain: { type: 'string' }, args: { type: 'array' }, as_user: { type: 'boolean' }, timeout_sec: { type: 'integer' } }, ['domain']),
   T('gh_cli', 'Run GitHub CLI (gh) for repo, PR, issue, release, workflow, and status operations.', { command: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['command']),
@@ -244,6 +309,11 @@ export async function nativeCall(name, args = {}) {
       const out = {
         ok: true, root: HOME, os: platform(), arch: arch(), shell: '/bin/zsh',
         mode: 'power', engine: 'omnibridge-native', tools: [...NATIVE_NAMES],
+        path_conventions: {
+          files_and_cli: 'home-relative or ~/... (jailed to HOME)',
+          obsidian: 'vault-relative under ~/Obsidian (e.g. "科研与教学/note.md"; also accepts "Obsidian/..." or "~/Obsidian/...")',
+          shell_exec: 'cwd home-relative (default HOME); commands run in zsh with macOS system proxy inherited',
+        },
       };
       if ((args.include || []).includes('tree')) out.tree = walk(HOME, 1).slice(0, args.tree_max_entries || 60);
       if ((args.include || []).includes('ports')) out.ports = (await shellRun("lsof -nP -iTCP -sTCP:LISTEN | head -30", HOME)).stdout;
@@ -251,7 +321,7 @@ export async function nativeCall(name, args = {}) {
     }
     case 'files_list': {
       const abs = jail(args.path || '.');
-      return { ok: true, path: rel(abs), entries: walk(abs, Math.min(args.depth ?? 2, 4)) };
+      return { ok: true, path: rel(abs), entries: walk(abs, Math.min(args.depth ?? 2, 4), [], true) };
     }
     case 'files_glob': {
       const base = jail(args.path || '.');
@@ -377,7 +447,8 @@ export async function nativeCall(name, args = {}) {
     }
     case 'shell_exec': {
       const cwd = jail(args.cwd || '.');
-      const r = await shellRun(String(args.command || ''), cwd, Math.min(args.timeout_sec || 20, 30));
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 300);
+      const r = await shellRun(String(args.command || ''), cwd, timeoutSec);
       return { ...r, cwd: rel(cwd) };
     }
     case 'exec_tool': {
@@ -385,14 +456,17 @@ export async function nativeCall(name, args = {}) {
       if (args.tool !== 'shell' && !TOOL_CMD[args.tool]) {
         return { ok: false, error: `tool not allowlisted: ${args.tool}`, allowed: ['shell', ...Object.keys(TOOL_CMD)] };
       }
-      return shellRun(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 20, 30));
+      return shellRun(toolCommand(args.tool, args.args), cwd, Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 300));
     }
     case 'job_submit': {
       const cwd = jail(args.cwd || '.');
-      if (args.tool !== 'shell' && !TOOL_CMD[args.tool]) {
-        return { ok: false, error: `tool not allowlisted: ${args.tool}`, allowed: ['shell', ...Object.keys(TOOL_CMD)] };
+      const tool = args.command && !args.tool ? 'shell' : args.tool;
+      const toolArgs = args.command && !args.tool ? [String(args.command)] : args.args;
+      if (tool !== 'shell' && !TOOL_CMD[tool]) {
+        return { ok: false, error: `tool not allowlisted: ${tool}`, allowed: ['shell', ...Object.keys(TOOL_CMD)] };
       }
-      const job = spawnJob(toolCommand(args.tool, args.args), cwd, Math.min(args.timeout_sec || 300, 600));
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 300, 1), 1800);
+      const job = spawnJob(toolCommand(tool, toolArgs), cwd, timeoutSec);
       if (args.wait_sec) await new Promise((r) => setTimeout(r, Math.min(args.wait_sec, 25) * 1000));
       return jobView(job);
     }
@@ -453,11 +527,54 @@ export async function nativeCall(name, args = {}) {
       return { ok: true, matches: lines, count: lines.length };
     }
     case 'obsidian_read': {
-      const vault = join(HOME, 'Obsidian');
-      const abs = resolve(vault, String(args.path || ''));
-      if (abs !== vault && !abs.startsWith(vault + '/')) return { ok: false, error: `obsidian path outside vault: ${args.path}` };
+      let vault, abs;
+      try { ({ vault, abs } = resolveObsidianPath(args.path)); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
       if (!existsSync(abs)) return { ok: false, error: `note not found: ${args.path}` };
-      return readSlice(abs, 1, 400, false);
+      const start = Math.max(Number(args.start_line) || 1, 1);
+      const end = Math.max(Number(args.end_line) || (start + 399), start);
+      const slice = readSlice(abs, start, end, !!args.line_numbers);
+      if (!slice.ok) return slice;
+      const actualEnd = Math.min(end, start + 799, slice.total_lines);
+      return {
+        ...slice,
+        path: relative(vault, abs),
+        start_line: start,
+        end_line: actualEnd,
+        truncated: actualEnd < slice.total_lines,
+        ...fileMeta(abs),
+      };
+    }
+    case 'obsidian_write': {
+      let vault, abs;
+      try { ({ vault, abs } = resolveObsidianPath(args.path)); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+      const exists = existsSync(abs);
+      if (exists && !args.overwrite && !args.append) {
+        return { ok: false, error: 'exists; set overwrite=true or append=true' };
+      }
+      const cp = checkpoint([rel(abs)], 'obsidian_write');
+      mkdirSync(dirname(abs), { recursive: true });
+      if (exists && args.append) {
+        appendFileSync(abs, String(args.content ?? ''));
+      } else {
+        writeFileSync(abs, String(args.content ?? ''));
+      }
+      return { ok: true, path: relative(vault, abs), ...fileMeta(abs), checkpoint: cp };
+    }
+    case 'obsidian_patch': {
+      let vault, abs;
+      try { ({ vault, abs } = resolveObsidianPath(args.path)); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+      if (!existsSync(abs)) return { ok: false, error: `note not found: ${args.path}` };
+      const cp = checkpoint([rel(abs)], 'obsidian_patch');
+      let text = readFileSync(abs, 'utf8');
+      for (const e of args.edits || []) {
+        if (!text.includes(e.target)) {
+          checkpoints({ action: 'restore', cp_id: cp });
+          return { ok: false, error: `target not found in ${args.path}`, rolled_back: true, checkpoint: cp };
+        }
+        text = e.replace_all ? text.split(e.target).join(e.replacement) : text.replace(e.target, e.replacement);
+      }
+      writeFileSync(abs, text);
+      return { ok: true, path: relative(vault, abs), ...fileMeta(abs), checkpoint: cp };
     }
     case 'obsidian_cli': {
       const allowed = ['read','search','create','append','property:set','property:read','backlinks','tasks','tags','aliases','daily:read','daily:append','dev:screenshot','dev:dom','dev:errors','open','outline'];

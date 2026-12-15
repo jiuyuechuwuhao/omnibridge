@@ -8,24 +8,56 @@ collab board, and report to a Feishu/Lark chat named per dispatch.
 Local agents that already have a terminal do not need this. OmniBridge is for
 cloud seats (web agents, hosted assistants) that must act on your machine.
 
-## Tools (39)
+## Tools
 
-- Files: `workspace_spec`, `files_list`, `files_glob`, `files_search`,
+Query `tools/list` or `workspace_spec` at runtime for the authoritative list and schemas.
+
+- Files: `workspace_spec`, `files_list` (with `size` & `mtime`), `files_glob`, `files_search`,
   `files_search_batch`, `files_outline`, `files_read`, `files_read_batch`,
   `files_read_image`, `files_patch`, `files_write`, `files_move`, `files_delete`
-- Terminal: `shell_exec`, `exec_tool`, `job_submit`, `job_status`, `job_list`,
-  `job_cancel`, `proc_manage`, `local_http_check`
+- Terminal & Batching: `shell_exec` (default 30s, max 300s; inherits macOS system proxy),
+  `exec_tool`, `job_submit`, `job_status`, `job_list`, `job_cancel`, `proc_manage`,
+  `local_http_check`, `batch_call` (merge up to 20 tool calls in one request)
 - State: `checkpoints_manage`, `memory_manage`, `collab_board`
   (stored under `~/.omnibridge/`)
-- Feishu/Lark: `feishu_report(chat_id, text)`, `feishu_read`, `feishu_search`,
+- Feishu/Lark: `feishu_report(chat_id, text)`, `feishu_read`, `feishu_search`
+  (auto-falls back to filtering latest 50 chat messages if `search:message` scope is missing and `chat_id` is given),
   `feishu_cli` (docs, wiki, drive, base, task, calendar, markdown, sheets, slides, minutes, note, im)
 - GitHub: `gh_cli` (repo, pr, issue, release, run, workflow, api, status, search, auth status)
 - Office & Docs: `office_cli` (`.pptx`/`.docx`/`.xlsx` create/query/edit/batch/validate, checkpointed),
   `doc_convert` (`pandoc` + headless LibreOffice `soffice` to PDF)
 - PDF: `pdf_tool` (`liteparse_parse`, `liteparse_screenshot`, `pdftotext`, `pdftoppm`, `pdfinfo`, `mutool`)
-- Notes: `obsidian_search`, `obsidian_read`, `obsidian_cli` (write/property/render screenshot+DOM verification)
+- Notes: `obsidian_search`, `obsidian_read` (returns `bytes`, `mtime`, `sha256`, slice metadata),
+  `obsidian_write`, `obsidian_patch` (checkpointed; returns `bytes`, `mtime`, `sha256`),
+  `obsidian_cli` (write/property/render screenshot+DOM verification)
 - Project status (read-only): `git_status`, `dispatch_registry`,
   `seal_status`, `gate_report`
+
+## Path Conventions
+
+| Tool family | Path base | Accepted formats & notes |
+| :--- | :--- | :--- |
+| `files_*`, `office_cli`, `doc_convert`, `pdf_tool`, `git_status`, `gate_report` | `$HOME` | Home-relative (`Downloads/a.md`), `~/...`, or absolute inside `$HOME` |
+| `obsidian_read`, `obsidian_write`, `obsidian_patch` | `$HOME/Obsidian` | Vault-relative (`科研与教学/note.md`); also accepts `Obsidian/...` or `~/Obsidian/...` |
+| `shell_exec`, `job_submit`, `exec_tool` | `cwd` (default `$HOME`) | `cwd` is home-relative; commands run in `zsh -lc` with macOS system proxy (`scutil --proxy`) inherited and `NO_PROXY` protecting `feishu.cn` / `localhost` |
+
+## Long-running Jobs (`job_submit`)
+
+Use `shell_exec` for commands up to **300s**. For longer downloads, builds, or conversions (up to **1800s**), submit via `job_submit` (accepts either `tool` + `args` or shorthand `command`):
+
+```json
+{ "tool": "shell", "args": ["yt-dlp -o ~/Downloads/video.mp4 https://..."], "timeout_sec": 600, "wait_sec": 2 }
+```
+
+Allowed `tool` values: `shell`, `git`, `rg`, `pytest`, `python_check`, `npm_test`, `bun_test`, `go_test`, `cargo_check`, `wt`. Poll progress with `job_status({ "job_id": "..." })` and inspect history with `job_list({})`.
+
+## Feishu Search Scope
+
+`feishu_search` uses `lark-cli im +messages-search` which requires the `search:message` user OAuth scope. If that scope is not granted and `chat_id` is provided, OmniBridge automatically falls back to filtering the latest 50 messages in that chat. To enable full cross-chat search, run once on the host:
+
+```sh
+lark-cli auth login --scope "search:message"
+```
 
 Writes are checkpointed first (latest 50 kept). Secret-like files
 (`.env*`, `*.pem`, `*.key`, credentials) are refused. Paths are jailed to the
@@ -92,7 +124,7 @@ flowchart LR
     M[Muse] -->|HTTPS + Bearer token| T[Tunnel]
     Q[Amazon Quick] -->|stdio| O
   end
-  T --> O[OmniBridge<br/>39 tools]
+  T --> O[OmniBridge]
   O --> F[Files in home dir]
   O --> S[Shell / jobs / processes]
   O --> C[Checkpoints / memory / collab<br/>~/.omnibridge]

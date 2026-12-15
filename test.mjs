@@ -23,12 +23,18 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.3.1');
-  assert.equal(health.tool_count, 39);
+  assert.equal(health.version, '2.4.0');
+  assert.equal(health.tool_count, 42);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
   const specData = JSON.parse(spec.result.content[0].text);
-  assert.equal(specData.tools.length, 39, `workspace_spec expected 39 tools, got ${specData.tools.length}`);
+  assert.equal(specData.tools.length, 42, `workspace_spec expected 42 tools, got ${specData.tools.length}`);
+  assert.ok(specData.path_conventions?.obsidian, 'workspace_spec includes path_conventions');
+
+  const listRes = await call('tools/call', { name: 'files_list', arguments: { path: '.agents/mcp/omnibridge', depth: 1 } });
+  const listData = JSON.parse(listRes.result.content[0].text);
+  const pkgEntry = listData.entries.find((e) => e.path.endsWith('package.json'));
+  assert.ok(pkgEntry && typeof pkgEntry.size === 'number' && typeof pkgEntry.mtime === 'string', 'files_list includes size and mtime');
 
   const globRes = await call('tools/call', { name: 'files_glob', arguments: { path: '.agents/mcp/omnibridge', pattern: '*.mjs' } });
   const globData = JSON.parse(globRes.result.content[0].text);
@@ -49,8 +55,8 @@ try {
 
   const tools = await call('tools/list');
   const names = new Set(tools.result.tools.map((t) => t.name));
-  assert.equal(tools.result.tools.length, 39, `expected 39 tools, got ${tools.result.tools.length}`);
-  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool']) {
+  assert.equal(tools.result.tools.length, 42, `expected 42 tools, got ${tools.result.tools.length}`);
+  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call']) {
     assert.ok(names.has(req), `missing tool ${req}`);
   }
 
@@ -68,6 +74,8 @@ try {
     ['doc_convert', { engine: 'pandoc', input: '/etc/passwd' }],
     ['pdf_tool', { action: 'evil_action', file: '~/.omnibridge/token' }],
     ['obsidian_read', { path: '../../.ssh/id_rsa' }],
+    ['obsidian_write', { path: '../../.ssh/test.md', content: 'x' }],
+    ['batch_call', { calls: [{ name: 'batch_call', arguments: { calls: [] } }] }],
     ['exec_tool', { tool: 'rm_rf' }],
   ];
   for (const [name, args] of negs) {
@@ -139,6 +147,56 @@ try {
 
   const rOffice = await call('tools/call', { name: 'office_cli', arguments: { command: 'help' } });
   assert.equal(rOffice.result.isError, false, `office_cli failed: ${rOffice.result.content[0].text}`);
+
+  // Obsidian write -> patch -> read -> cleanup
+  const obsRel = '科研与教学/_omnibridge_test_tmp.md';
+  const obsAbs = join(homedir(), 'Obsidian', obsRel);
+  try {
+    const rObsW = await call('tools/call', { name: 'obsidian_write', arguments: { path: obsRel, content: '# Test\n\nline one\n', overwrite: true } });
+    assert.equal(rObsW.result.isError, false, 'obsidian_write ok');
+    const wData = JSON.parse(rObsW.result.content[0].text);
+    assert.ok(wData.bytes > 0 && wData.mtime && wData.sha256, 'obsidian_write metadata ok');
+
+    const rObsP = await call('tools/call', { name: 'obsidian_patch', arguments: { path: obsRel, edits: [{ target: 'line one', replacement: 'line two' }] } });
+    assert.equal(rObsP.result.isError, false, 'obsidian_patch ok');
+    const pData = JSON.parse(rObsP.result.content[0].text);
+
+    const rObsR = await call('tools/call', { name: 'obsidian_read', arguments: { path: obsRel, start_line: 1, end_line: 20 } });
+    assert.equal(rObsR.result.isError, false, 'obsidian_read ok');
+    const rData = JSON.parse(rObsR.result.content[0].text);
+    assert.ok(rData.content.includes('line two'), 'obsidian_read reflects patch');
+    assert.equal(rData.sha256, pData.sha256, 'obsidian_read sha256 matches obsidian_patch');
+    assert.equal(rData.bytes, pData.bytes, 'obsidian_read bytes matches obsidian_patch');
+  } finally {
+    rmSync(obsAbs, { force: true });
+  }
+
+  // job_submit -> job_status -> job_list
+  const rJob = await call('tools/call', { name: 'job_submit', arguments: { tool: 'shell', args: ['echo job_ok && sleep 1 && echo job_done'], wait_sec: 3 } });
+  assert.equal(rJob.result.isError, false, 'job_submit ok');
+  const jobId = JSON.parse(rJob.result.content[0].text).job_id;
+  const rJobStat = await call('tools/call', { name: 'job_status', arguments: { job_id: jobId } });
+  const statData = JSON.parse(rJobStat.result.content[0].text);
+  assert.equal(statData.status, 'done', `expected job done, got ${statData.status}`);
+  assert.ok(statData.stdout.includes('job_done'), 'job_status stdout has job_done');
+  const rJobList = await call('tools/call', { name: 'job_list', arguments: { limit: 5 } });
+  assert.ok(JSON.parse(rJobList.result.content[0].text).jobs.some((j) => j.job_id === jobId), 'job_list includes submitted job');
+
+  // batch_call
+  const rBatch = await call('tools/call', {
+    name: 'batch_call',
+    arguments: {
+      parallel: true,
+      calls: [
+        { name: 'files_list', arguments: { path: '.agents/mcp/omnibridge', depth: 1 } },
+        { name: 'workspace_spec', arguments: {} },
+      ],
+    },
+  });
+  assert.equal(rBatch.result.isError, false, 'batch_call ok');
+  const bData = JSON.parse(rBatch.result.content[0].text);
+  assert.equal(bData.count, 2);
+  assert.equal(bData.failed, 0);
 
   console.log('ALL TESTS PASS', tools.result.tools.length, 'tools');
 } finally {
