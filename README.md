@@ -8,6 +8,20 @@ collab board, and report to a Feishu/Lark chat named per dispatch.
 Local agents that already have a terminal do not need this. OmniBridge is for
 cloud seats (web agents, hosted assistants) that must act on your machine.
 
+## Quick Decision Tree: Which Setup Do You Need?
+
+```text
+Which seat are you using?
+├── Cloud agent (e.g. Muse) ──► Must install Tailscale (or equivalent HTTPS tunnel) FIRST, then OmniBridge (--http)
+└── Local / stdio client (e.g. AWS Quick, local MCP host) ──► stdio direct connection, NO Tailscale needed
+```
+
+**Why does a cloud agent need a tunnel?**  
+Think of OmniBridge as a **butler inside your Mac house**, listening behind a locked local door (`127.0.0.1:8790`).
+- **Local / `stdio` seats** sit inside the house — they talk to the butler directly.
+- **Cloud seats (Muse)** live outside on the internet and cannot reach `127.0.0.1` on your Mac. You must open a secure HTTPS window on the wall using **Tailscale Funnel** (or an equivalent tunnel).
+- **OmniBridge itself does NOT depend on Tailscale** — it only depends on having a reachable channel. Everything Muse does through OmniBridge (reading/writing files, editing Obsidian notes, or calling `lark-cli` to send Feishu reports) enters through that tunnel window and executes locally on your Mac.
+
 ## Tools
 
 Query `tools/list` or `workspace_spec` at runtime for the authoritative list and schemas.
@@ -120,17 +134,19 @@ seats.
 
 ```mermaid
 flowchart LR
-  subgraph Cloud seats
-    M[Muse] -->|HTTPS + Bearer token| T[Tunnel]
-    Q[Amazon Quick] -->|stdio| O
+  subgraph Cloud & Local Seats
+    M[Muse (Cloud)] -->|HTTPS + Bearer token| T[Tailscale Funnel<br/>or equivalent tunnel<br/>/omnibridge]
+    Q[AWS Quick (Local stdio)] -->|stdio| O
   end
-  T --> O[OmniBridge]
+  T -->|http://127.0.0.1:8790| O[OmniBridge]
   O --> F[Files in home dir]
   O --> S[Shell / jobs / processes]
   O --> C[Checkpoints / memory / collab<br/>~/.omnibridge]
   O --> L[lark-cli]
   L --> H[Feishu chat named<br/>per dispatch]
 ```
+
+> **Path split (`/omnibridge` vs `/`)**: When sharing one Tailscale Funnel host with other local services (e.g. a web app on `/`), mount OmniBridge on `/omnibridge` (`--set-path=/omnibridge`) so it never collides with `/`.
 
 One server, two transports: stdio for local MCP clients, HTTP for cloud
 clients behind your own tunnel. The Feishu target chat is a call parameter
@@ -144,20 +160,99 @@ to different chats and every report returns a `message_id` as proof.
 - Amazon Quick became a full coding seat: read code, edit it, run tests,
   report with evidence — no relay, no webhook.
 
-## Install
+## Install & Setup
+
+First clone and run the smoke test:
 
 ```sh
 git clone https://github.com/jiuyuechuwuhao/omnibridge.git
 cd omnibridge
 node test.mjs        # smoke test, no dependencies
-node omnibridge.mjs  # stdio mode for local MCP clients
 ```
 
-For a cloud client, run HTTP mode behind a tunnel you control and set a
-Bearer token (see above). Point the client at
-`omnibridge-mcp.example.json` and adjust the path.
+### Route A: Cloud Seat (e.g. Muse via Tailscale Funnel)
+
+1. **Install & sign in to Tailscale**: Install the macOS Tailscale App and sign in to your tailnet.
+2. **Enable Tailscale auto-start**: Add Tailscale to **System Settings → General → Login Items** so it starts automatically after reboot.
+3. **Generate a Bearer token**:
+   ```sh
+   mkdir -p ~/.omnibridge && openssl rand -hex 32 > ~/.omnibridge/token && chmod 600 ~/.omnibridge/token
+   ```
+4. **Start OmniBridge in HTTP mode**:
+   ```sh
+   OMNIBRIDGE_HTTP_PORT=8790 node omnibridge.mjs --http
+   ```
+5. **Expose `/omnibridge` via Tailscale Funnel**:
+   ```sh
+   tailscale funnel --bg --set-path=/omnibridge http://127.0.0.1:8790
+   ```
+6. **Configure Muse connector**: Set the MCP URL to `https://<your-mac>.<your-tailnet>.ts.net/omnibridge/mcp` and paste the Bearer token from `~/.omnibridge/token`.
+7. **Verify from outside**:
+   ```sh
+   curl -fsS https://<your-mac>.<your-tailnet>.ts.net/omnibridge/health
+   # Expected: {"ok":true,"name":"omnibridge","version":"...","tool_count":...}
+   ```
+
+### Route B: Local / `stdio` Seat (e.g. AWS Quick)
+
+No Tailscale or tunnel is needed. Point your MCP client at `omnibridge-mcp.example.json` (adjusting the absolute path to `omnibridge.mjs`):
+
+```json
+{
+  "mcpServers": {
+    "omnibridge": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["/path/to/omnibridge/omnibridge.mjs"]
+    }
+  }
+}
+```
+
+### Auto-Start on macOS Reboot (LaunchAgent + Login Items)
+
+For unattended cloud access after a Mac reboot, **both** pieces must auto-start:
+1. **Tailscale App** in macOS **Login Items**.
+2. **OmniBridge HTTP LaunchAgent** at `~/Library/LaunchAgents/com.omnibridge.http.plist` with `RunAtLoad` + `KeepAlive`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.omnibridge.http</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/path/to/omnibridge/omnibridge.mjs</string>
+    <string>--http</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/Users/you/.local/bin:/Users/you/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>OMNIBRIDGE_HTTP_PORT</key><string>8790</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+### Troubleshooting (`empty reply` from Cloud Seat)
+
+If a cloud seat suddenly gets `empty reply` (especially after a Mac reboot):
+1. **Check Tailscale App**: Confirm the Tailscale macOS App is actually running and in **Login Items** (do not rely solely on `tailscale status` text output).
+2. **Check Funnel route**: Run `tailscale funnel status` and verify `/omnibridge` maps to `http://127.0.0.1:8790`.
+3. **Check local OmniBridge**: Run `curl -fsS http://127.0.0.1:8790/health` on the Mac to confirm the local HTTP server is alive.
 
 Optional: install `lark-cli` for the Feishu tools, `gh` for `gh_cli`, `officecli` for `office_cli`, `pandoc` / LibreOffice (`soffice`) for `doc_convert`, `liteparse` / Poppler (`pdftotext`, `pdftoppm`, `pdfinfo`) / `mutool` for `pdf_tool`, and keep an Obsidian vault at `~/Obsidian` for the notes tools. Everything else works without them.
+
+## Known Issues (v2.4.0)
+
+1. **Cloud round-trip latency (~6.5–8.5s per call)**: HTTP `keepAlive` does not eliminate per-call overhead for cloud clients that spawn a new request/process per tool call. Use `batch_call` to merge small calls; do not use local `5ms` benchmarks to represent cloud latency.
+2. **`feishu_search` OAuth scope**: Full cross-chat search requires the `search:message` user scope (`lark-cli auth login --scope "search:message"`). Without it, OmniBridge falls back to filtering the latest 50 messages when `chat_id` is provided.
+3. **Concurrent HTTP response capture**: `omnibridge.mjs` currently uses a module-level `capture` array for HTTP responses; two simultaneous HTTP requests could interleave responses (scheduled to be refactored to per-request capture).
+4. **Startup-only proxy detection**: `detectMacProxyEnv()` reads `scutil --proxy` once at process startup; changing Clash/system proxy mid-run requires restarting OmniBridge, and some setups only populate `https_proxy`.
+5. **AWS Quick reload timing**: Local `stdio` clients (such as AWS Quick) must be restarted between tasks to pick up `v2.4.0`.
 
 ## Sync Local & GitHub
 
