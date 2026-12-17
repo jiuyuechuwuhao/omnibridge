@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const env = { ...process.env, OMNIBRIDGE_TOKEN: 'test-token', OMNIBRIDGE_HTTP_PORT: '8793' };
-const srv = spawn('node', ['omnibridge.mjs', '--http'], { env });
 const tmpDir = join(homedir(), '.omnibridge', '_test_tmp');
+mkdirSync(tmpDir, { recursive: true });
+const oauthClientFile = join(tmpDir, 'oauth_client.json');
+const oauthClient = { client_id: 'test-client-id', client_secret: 'test-client-secret' };
+writeFileSync(oauthClientFile, JSON.stringify(oauthClient));
+
+const env = { ...process.env, OMNIBRIDGE_TOKEN: 'test-token', OMNIBRIDGE_HTTP_PORT: '8793', OMNIBRIDGE_OAUTH_CLIENT_FILE: oauthClientFile };
+const srv = spawn('node', ['omnibridge.mjs', '--http'], { env });
 
 try {
   await new Promise((r) => setTimeout(r, 800));
@@ -23,7 +29,7 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.4.0');
+  assert.equal(health.version, '2.5.0');
   assert.equal(health.tool_count, 42);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
@@ -65,6 +71,109 @@ try {
 
   const unauth = await fetch('http://127.0.0.1:8793/mcp', { method: 'POST', body: '{}' });
   assert.equal(unauth.status, 401, '401 unauth');
+  assert.ok(unauth.headers.get('www-authenticate')?.includes('resource_metadata='), '401 includes WWW-Authenticate resource_metadata');
+
+  // OAuth 2.0 + PKCE S256 full flow
+  const metaRes = await fetch('http://127.0.0.1:8793/omnibridge/.well-known/oauth-authorization-server');
+  assert.equal(metaRes.status, 200, 'oauth metadata 200');
+  const meta = await metaRes.json();
+  assert.ok(meta.authorization_endpoint.endsWith('/oauth/authorize'), 'meta authorization_endpoint');
+  assert.ok(meta.token_endpoint.endsWith('/oauth/token'), 'meta token_endpoint');
+
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const redirectUri = 'https://quick.aws.com/oauth/callback';
+
+  // Negative 1: authorize without valid OmniBridge token must fail (403)
+  const badAuthz = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: redirectUri,
+      state: 'st1', code_challenge: challenge, code_challenge_method: 'S256', token: 'wrong-token',
+    }),
+    redirect: 'manual',
+  });
+  assert.equal(badAuthz.status, 403, 'authorize rejects wrong token');
+
+  // Valid authorize -> 302 with code
+  const goodAuthz = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: redirectUri,
+      state: 'st1', code_challenge: challenge, code_challenge_method: 'S256', token: 'test-token',
+    }),
+    redirect: 'manual',
+  });
+  assert.equal(goodAuthz.status, 302, 'authorize redirects with code');
+  const code = new URL(goodAuthz.headers.get('location')).searchParams.get('code');
+  assert.ok(code, 'authorization code issued');
+
+  // Negative 2: wrong client_secret -> 401
+  const badSecret = await fetch('http://127.0.0.1:8793/omnibridge/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', code, redirect_uri: redirectUri,
+      client_id: oauthClient.client_id, client_secret: 'wrong-secret', code_verifier: verifier,
+    }),
+  });
+  assert.equal(badSecret.status, 401, 'token rejects wrong client_secret');
+
+  // Re-issue code (previous code was consumed/invalidated or issue fresh for PKCE test)
+  const goodAuthz2 = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: redirectUri,
+      state: 'st2', code_challenge: challenge, code_challenge_method: 'S256', token: 'test-token',
+    }),
+    redirect: 'manual',
+  });
+  const code2 = new URL(goodAuthz2.headers.get('location')).searchParams.get('code');
+
+  // Negative 3: wrong PKCE code_verifier -> 400
+  const badPkce = await fetch('http://127.0.0.1:8793/omnibridge/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', code: code2, redirect_uri: redirectUri,
+      client_id: oauthClient.client_id, client_secret: oauthClient.client_secret, code_verifier: 'wrong-verifier',
+    }),
+  });
+  assert.equal(badPkce.status, 400, 'token rejects wrong PKCE verifier');
+
+  // Valid flow: issue code3 -> exchange for access_token -> call tools/list
+  const goodAuthz3 = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: redirectUri,
+      state: 'st3', code_challenge: challenge, code_challenge_method: 'S256', token: 'test-token',
+    }),
+    redirect: 'manual',
+  });
+  const code3 = new URL(goodAuthz3.headers.get('location')).searchParams.get('code');
+  const tokRes = await fetch('http://127.0.0.1:8793/omnibridge/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', code: code3, redirect_uri: redirectUri,
+      client_id: oauthClient.client_id, client_secret: oauthClient.client_secret, code_verifier: verifier,
+    }),
+  });
+  assert.equal(tokRes.status, 200, 'token exchange 200');
+  const tokData = await tokRes.json();
+  assert.ok(tokData.access_token, 'access_token issued');
+
+  const oauthListRes = await fetch('http://127.0.0.1:8793/mcp', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${tokData.access_token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list' }),
+  });
+  const oauthList = await oauthListRes.json();
+  assert.equal(oauthList.result.tools.length, 42, 'OAuth access_token tools/list returns 42');
 
   // Negative security checks
   const negs = [

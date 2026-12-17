@@ -193,7 +193,7 @@ node test.mjs        # smoke test, no dependencies
    # Expected: {"ok":true,"name":"omnibridge","version":"...","tool_count":...}
    ```
 
-### Route B: Local / `stdio` Seat (e.g. AWS Quick)
+### Route B: Local / `stdio` Seat (e.g. AWS Quick Desktop)
 
 No Tailscale or tunnel is needed. Point your MCP client at `omnibridge-mcp.example.json` (adjusting the absolute path to `omnibridge.mjs`):
 
@@ -207,6 +207,23 @@ No Tailscale or tunnel is needed. Point your MCP client at `omnibridge-mcp.examp
   }
 }
 ```
+
+### Route C: Cloud Web Seat with Custom OAuth (e.g. AWS Quick Web)
+
+For hosted web clients that require **OAuth 2.0 Authorization Code + PKCE (S256)** instead of static Bearer headers:
+
+1. Complete **Route A** steps 1–5 so `https://<your-mac>.<your-tailnet>.ts.net/omnibridge` is exposed via Tailscale Funnel.
+2. Create `~/.omnibridge/oauth_client.json` (`chmod 600`) with a static `client_id` and `client_secret`:
+   ```sh
+   node -e 'const c=require("crypto"); console.log(JSON.stringify({client_id:"omnibridge-quick-"+c.randomBytes(6).toString("hex"),client_secret:c.randomBytes(24).toString("hex")},null,2))' > ~/.omnibridge/oauth_client.json && chmod 600 ~/.omnibridge/oauth_client.json
+   ```
+3. In the AWS Quick Web **Custom OAuth App** form, fill in:
+   - **MCP URL**: `https://<your-mac>.<your-tailnet>.ts.net/omnibridge/mcp`
+   - **Client ID**: `client_id` from `~/.omnibridge/oauth_client.json`
+   - **Client Secret**: `client_secret` from `~/.omnibridge/oauth_client.json`
+   - **Authorization URL**: `https://<your-mac>.<your-tailnet>.ts.net/omnibridge/oauth/authorize`
+   - **Token URL**: `https://<your-mac>.<your-tailnet>.ts.net/omnibridge/oauth/token`
+4. During the OAuth popup, enter your existing OmniBridge Bearer token (`~/.omnibridge/token`) to approve the authorization code. Only `https://quick.aws.com` and `https://*.aws.com` `redirect_uri` targets are allowed.
 
 ### Auto-Start on macOS Reboot (LaunchAgent + Login Items)
 

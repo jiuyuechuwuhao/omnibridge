@@ -9,8 +9,9 @@ import { execFile } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.4.0';
+const VERSION = '2.5.0';
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
 const LARK_CLI = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
@@ -37,6 +38,45 @@ function loadToken() {
 const TOKEN = loadToken();
 const TOKENS = new Set([TOKEN].filter(Boolean));
 try { const t = readFileSync(join(homedir(), '.omnibridge', 'token'), 'utf8').trim(); if (t) TOKENS.add(t); } catch {}
+const OAUTH_TOKENS = new Set();
+const AUTH_CODES = new Map();
+function loadOAuthClient() {
+  const p = process.env.OMNIBRIDGE_OAUTH_CLIENT_FILE || join(homedir(), '.omnibridge', 'oauth_client.json');
+  try {
+    if (!existsSync(p)) return null;
+    const d = JSON.parse(readFileSync(p, 'utf8'));
+    if (d?.client_id && d?.client_secret) return { client_id: String(d.client_id), client_secret: String(d.client_secret) };
+  } catch {}
+  return null;
+}
+function safeEqual(a, b) {
+  const ha = createHash('sha256').update(String(a || '')).digest();
+  const hb = createHash('sha256').update(String(b || '')).digest();
+  return timingSafeEqual(ha, hb);
+}
+function isAllowedRedirectUri(uri) {
+  try {
+    const u = new URL(String(uri || ''));
+    return u.protocol === 'https:' && (u.hostname === 'quick.aws.com' || u.hostname.endsWith('.aws.com'));
+  } catch {
+    return false;
+  }
+}
+function oauthIssuer(req, url) {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:8790');
+  const proto = String(req.headers['x-forwarded-proto'] || (host.includes('.ts.net') ? 'https' : 'http'));
+  const prefix = url.pathname.startsWith('/omnibridge') || host.includes('.ts.net') ? '/omnibridge' : '';
+  return `${proto}://${host}${prefix}`;
+}
+function escHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function parseParams(body, contentType = '') {
+  if (String(contentType).includes('application/json')) {
+    try { return JSON.parse(body || '{}'); } catch { return {}; }
+  }
+  return Object.fromEntries(new URLSearchParams(body || ''));
+}
 let sessionId = '';
 
 const FEISHU_TOOL = {
@@ -378,13 +418,126 @@ if (process.argv.includes('--http')) {
   const port = Number(process.env.OMNIBRIDGE_HTTP_PORT) || 8790;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
-    if (req.method === 'GET' && url.pathname.endsWith('/health')) {
+    const route = url.pathname.replace(/^\/omnibridge(?=\/|$)/, '') || '/';
+    const issuer = oauthIssuer(req, url);
+
+    if (req.method === 'GET' && route.endsWith('/health')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, name: 'omnibridge', version: VERSION, tool_count: TOOL_COUNT }));
     }
+
+    if (req.method === 'GET' && (route === '/.well-known/oauth-authorization-server' || route === '/.well-known/oauth-protected-resource')) {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({
+        issuer,
+        resource: `${issuer}/mcp`,
+        authorization_servers: [issuer],
+        authorization_endpoint: `${issuer}/oauth/authorize`,
+        token_endpoint: `${issuer}/oauth/token`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+      }));
+    }
+
+    if (route === '/oauth/authorize' && (req.method === 'GET' || req.method === 'POST')) {
+      const client = loadOAuthClient();
+      if (!client) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'oauth_not_configured' }));
+      }
+      let body = '';
+      if (req.method === 'POST') {
+        await new Promise((r) => { req.on('data', (c) => { body += c; }); req.on('end', r); });
+      }
+      const p = req.method === 'GET' ? Object.fromEntries(url.searchParams) : parseParams(body, req.headers['content-type']);
+      const responseType = String(p.response_type || '');
+      const clientId = String(p.client_id || '');
+      const redirectUri = String(p.redirect_uri || '');
+      const state = String(p.state || '');
+      const codeChallenge = String(p.code_challenge || '');
+      const codeChallengeMethod = String(p.code_challenge_method || '');
+
+      if (responseType !== 'code' || !safeEqual(clientId, client.client_id) || !isAllowedRedirectUri(redirectUri) || codeChallengeMethod !== 'S256' || !codeChallenge) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'invalid_request' }));
+      }
+
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end(`<!doctype html><html><head><meta charset="utf-8"><title>OmniBridge OAuth</title></head><body style="font-family:system-ui;max-width:420px;margin:48px auto;padding:0 16px"><h2>OmniBridge Authorization</h2><p>Enter your OmniBridge Bearer token to authorize <code>${escHtml(new URL(redirectUri).hostname)}</code>.</p><form method="POST" action="${escHtml(issuer)}/oauth/authorize"><input type="hidden" name="response_type" value="code"><input type="hidden" name="client_id" value="${escHtml(clientId)}"><input type="hidden" name="redirect_uri" value="${escHtml(redirectUri)}"><input type="hidden" name="state" value="${escHtml(state)}"><input type="hidden" name="code_challenge" value="${escHtml(codeChallenge)}"><input type="hidden" name="code_challenge_method" value="S256"><label>OmniBridge Token<br><input type="password" name="token" required style="width:100%;padding:8px;margin:8px 0 16px"></label><button type="submit" style="padding:8px 16px">Authorize</button></form></body></html>`);
+      }
+
+      const suppliedToken = String(p.token || '').trim();
+      const tokenValid = suppliedToken && [...TOKENS].some((t) => safeEqual(suppliedToken, t));
+      if (!tokenValid) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'access_denied', error_description: 'invalid OmniBridge token' }));
+      }
+
+      const now = Date.now();
+      for (const [k, v] of AUTH_CODES) { if (v.expires_at < now) AUTH_CODES.delete(k); }
+      const code = randomBytes(24).toString('hex');
+      AUTH_CODES.set(code, { client_id: clientId, redirect_uri: redirectUri, code_challenge: codeChallenge, expires_at: now + 300_000 });
+      const loc = new URL(redirectUri);
+      loc.searchParams.set('code', code);
+      if (state) loc.searchParams.set('state', state);
+      res.writeHead(302, { location: loc.toString(), 'cache-control': 'no-store' });
+      return res.end();
+    }
+
+    if (route === '/oauth/token' && req.method === 'POST') {
+      const client = loadOAuthClient();
+      if (!client) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'oauth_not_configured' }));
+      }
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      return req.on('end', () => {
+        const p = parseParams(body, req.headers['content-type']);
+        let clientId = String(p.client_id || '');
+        let clientSecret = String(p.client_secret || '');
+        const authHdr = String(req.headers.authorization || '');
+        if (authHdr.startsWith('Basic ')) {
+          try {
+            const dec = Buffer.from(authHdr.slice(6), 'base64').toString('utf8');
+            const idx = dec.indexOf(':');
+            if (idx >= 0) { clientId = dec.slice(0, idx); clientSecret = dec.slice(idx + 1); }
+          } catch {}
+        }
+        if (p.grant_type !== 'authorization_code' || !safeEqual(clientId, client.client_id) || !safeEqual(clientSecret, client.client_secret)) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'invalid_client' }));
+        }
+        const entry = AUTH_CODES.get(String(p.code || ''));
+        AUTH_CODES.delete(String(p.code || ''));
+        if (!entry || entry.expires_at < Date.now() || entry.redirect_uri !== String(p.redirect_uri || '') || !safeEqual(entry.client_id, clientId)) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'invalid_grant' }));
+        }
+        const verifier = String(p.code_verifier || '');
+        const computed = createHash('sha256').update(verifier).digest('base64url');
+        if (!verifier || !safeEqual(computed, entry.code_challenge)) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'PKCE verification failed' }));
+        }
+        const accessToken = randomBytes(32).toString('hex');
+        OAUTH_TOKENS.add(accessToken);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ access_token: accessToken, token_type: 'Bearer', expires_in: 2592000 }));
+      });
+    }
+
     if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
-    if (TOKENS.size && !TOKENS.has(String(req.headers.authorization || '').replace(/^Bearer /, ''))) {
-      res.writeHead(401, { 'content-type': 'application/json' });
+    const bearer = String(req.headers.authorization || '').replace(/^Bearer /, '');
+    const authed = (!TOKENS.size && !OAUTH_TOKENS.size) || TOKENS.has(bearer) || OAUTH_TOKENS.has(bearer);
+    if (!authed) {
+      res.writeHead(401, {
+        'content-type': 'application/json',
+        'www-authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-authorization-server"`,
+      });
       return res.end(JSON.stringify({ error: 'unauthorized' }));
     }
     let body = '';
