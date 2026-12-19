@@ -8,11 +8,12 @@ import { join } from 'node:path';
 const tmpDir = join(homedir(), '.omnibridge', '_test_tmp');
 mkdirSync(tmpDir, { recursive: true });
 const oauthClientFile = join(tmpDir, 'oauth_client.json');
+const oauthTokensFile = join(tmpDir, 'oauth_tokens.json');
 const oauthClient = { client_id: 'test-client-id', client_secret: 'test-client-secret' };
 writeFileSync(oauthClientFile, JSON.stringify(oauthClient));
 
-const env = { ...process.env, OMNIBRIDGE_TOKEN: 'test-token', OMNIBRIDGE_HTTP_PORT: '8793', OMNIBRIDGE_OAUTH_CLIENT_FILE: oauthClientFile };
-const srv = spawn('node', ['omnibridge.mjs', '--http'], { env });
+const env = { ...process.env, OMNIBRIDGE_TOKEN: 'test-token', OMNIBRIDGE_HTTP_PORT: '8793', OMNIBRIDGE_OAUTH_CLIENT_FILE: oauthClientFile, OMNIBRIDGE_OAUTH_TOKENS_FILE: oauthTokensFile };
+let srv = spawn('node', ['omnibridge.mjs', '--http'], { env });
 
 try {
   await new Promise((r) => setTimeout(r, 800));
@@ -166,14 +167,41 @@ try {
   assert.equal(tokRes.status, 200, 'token exchange 200');
   const tokData = await tokRes.json();
   assert.ok(tokData.access_token, 'access_token issued');
+  assert.ok(tokData.refresh_token, 'refresh_token issued');
+
+  // Refresh token flow
+  const refRes = await fetch('http://127.0.0.1:8793/omnibridge/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token', refresh_token: tokData.refresh_token,
+      client_id: oauthClient.client_id, client_secret: oauthClient.client_secret,
+    }),
+  });
+  assert.equal(refRes.status, 200, 'refresh_token exchange 200');
+  const refData = await refRes.json();
+  assert.ok(refData.access_token && refData.refresh_token, 'refreshed tokens issued');
 
   const oauthListRes = await fetch('http://127.0.0.1:8793/mcp', {
     method: 'POST',
-    headers: { authorization: `Bearer ${tokData.access_token}`, 'content-type': 'application/json' },
+    headers: { authorization: `Bearer ${refData.access_token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list' }),
   });
   const oauthList = await oauthListRes.json();
   assert.equal(oauthList.result.tools.length, 44, 'OAuth access_token tools/list returns 44');
+
+  // Restart persistence check: kill srv, respawn with same oauthTokensFile, verify token still works
+  srv.kill();
+  await new Promise((r) => setTimeout(r, 400));
+  srv = spawn('node', ['omnibridge.mjs', '--http'], { env });
+  await new Promise((r) => setTimeout(r, 800));
+  const persistRes = await fetch('http://127.0.0.1:8793/mcp', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${refData.access_token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+  });
+  const persistList = await persistRes.json();
+  assert.equal(persistList.result.tools.length, 44, 'OAuth access_token persists across server restart');
 
   // Concurrent HTTP requests isolation check (4 parallel requests with distinct IDs)
   const conc = await Promise.all([101, 102, 103, 104].map((rid) =>

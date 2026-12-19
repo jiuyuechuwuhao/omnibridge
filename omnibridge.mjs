@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { NATIVE_TOOLS, NATIVE_NAMES, nativeCall, EXEC_ENV, resolveBin } from './native.mjs';
 import { execFile } from 'node:child_process';
-import { readFileSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, existsSync, readdirSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -38,7 +38,44 @@ function loadToken() {
 const TOKEN = loadToken();
 const TOKENS = new Set([TOKEN].filter(Boolean));
 try { const t = readFileSync(join(homedir(), '.omnibridge', 'token'), 'utf8').trim(); if (t) TOKENS.add(t); } catch {}
-const OAUTH_TOKENS = new Set();
+const OAUTH_TOKENS_FILE = process.env.OMNIBRIDGE_OAUTH_TOKENS_FILE || join(homedir(), '.omnibridge', 'oauth_tokens.json');
+function loadOAuthStore() {
+  try {
+    if (!existsSync(OAUTH_TOKENS_FILE)) return { access: {}, refresh: {} };
+    const d = JSON.parse(readFileSync(OAUTH_TOKENS_FILE, 'utf8'));
+    const now = Date.now();
+    const access = {};
+    const refresh = {};
+    for (const [k, v] of Object.entries(d?.access || {})) {
+      if (v && (!v.expires_at || v.expires_at > now)) access[k] = v;
+    }
+    for (const [k, v] of Object.entries(d?.refresh || {})) {
+      if (v && (!v.expires_at || v.expires_at > now)) refresh[k] = v;
+    }
+    return { access, refresh };
+  } catch {
+    return { access: {}, refresh: {} };
+  }
+}
+const OAUTH_STORE = loadOAuthStore();
+function saveOAuthStore() {
+  try {
+    mkdirSync(join(homedir(), '.omnibridge'), { recursive: true });
+    writeFileSync(OAUTH_TOKENS_FILE, JSON.stringify(OAUTH_STORE, null, 2));
+    chmodSync(OAUTH_TOKENS_FILE, 0o600);
+  } catch {}
+}
+function hasValidOAuthToken(bearer) {
+  if (!bearer) return false;
+  const entry = OAUTH_STORE.access[bearer];
+  if (!entry) return false;
+  if (entry.expires_at && entry.expires_at <= Date.now()) {
+    delete OAUTH_STORE.access[bearer];
+    saveOAuthStore();
+    return false;
+  }
+  return true;
+}
 const AUTH_CODES = new Map();
 function loadOAuthClient() {
   const p = process.env.OMNIBRIDGE_OAUTH_CLIENT_FILE || join(homedir(), '.omnibridge', 'oauth_client.json');
@@ -434,7 +471,7 @@ if (process.argv.includes('--http')) {
         authorization_endpoint: `${issuer}/oauth/authorize`,
         token_endpoint: `${issuer}/oauth/token`,
         response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
       }));
@@ -506,9 +543,30 @@ if (process.argv.includes('--http')) {
             if (idx >= 0) { clientId = dec.slice(0, idx); clientSecret = dec.slice(idx + 1); }
           } catch {}
         }
-        if (p.grant_type !== 'authorization_code' || !safeEqual(clientId, client.client_id) || !safeEqual(clientSecret, client.client_secret)) {
+        if (!safeEqual(clientId, client.client_id) || !safeEqual(clientSecret, client.client_secret)) {
           res.writeHead(401, { 'content-type': 'application/json' });
           return res.end(JSON.stringify({ error: 'invalid_client' }));
+        }
+        if (p.grant_type === 'refresh_token') {
+          const rt = String(p.refresh_token || '');
+          const rEntry = OAUTH_STORE.refresh[rt];
+          if (!rEntry || (rEntry.expires_at && rEntry.expires_at <= Date.now()) || !safeEqual(rEntry.client_id, clientId)) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'invalid_grant' }));
+          }
+          delete OAUTH_STORE.refresh[rt];
+          const accessToken = randomBytes(32).toString('hex');
+          const refreshToken = randomBytes(32).toString('hex');
+          const now = Date.now();
+          OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: now + 2592000 * 1000 };
+          OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: now + 15552000 * 1000 };
+          saveOAuthStore();
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer', expires_in: 2592000 }));
+        }
+        if (p.grant_type !== 'authorization_code') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'unsupported_grant_type' }));
         }
         const entry = AUTH_CODES.get(String(p.code || ''));
         AUTH_CODES.delete(String(p.code || ''));
@@ -523,15 +581,19 @@ if (process.argv.includes('--http')) {
           return res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'PKCE verification failed' }));
         }
         const accessToken = randomBytes(32).toString('hex');
-        OAUTH_TOKENS.add(accessToken);
+        const refreshToken = randomBytes(32).toString('hex');
+        const now = Date.now();
+        OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: now + 2592000 * 1000 };
+        OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: now + 15552000 * 1000 };
+        saveOAuthStore();
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        return res.end(JSON.stringify({ access_token: accessToken, token_type: 'Bearer', expires_in: 2592000 }));
+        return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer', expires_in: 2592000 }));
       });
     }
 
     if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
     const bearer = String(req.headers.authorization || '').replace(/^Bearer /, '');
-    const authed = (!TOKENS.size && !OAUTH_TOKENS.size) || TOKENS.has(bearer) || OAUTH_TOKENS.has(bearer);
+    const authed = (!TOKENS.size && !Object.keys(OAUTH_STORE.access).length) || TOKENS.has(bearer) || hasValidOAuthToken(bearer);
     if (!authed) {
       res.writeHead(401, {
         'content-type': 'application/json',
