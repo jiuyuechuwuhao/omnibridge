@@ -270,7 +270,7 @@ export const NATIVE_TOOLS = [
   T('files_search', 'Regex search text files.', { pattern: { type: 'string' }, path: { type: 'string' }, glob: { type: 'string' }, max_results: { type: 'integer' }, case_sensitive: { type: 'boolean' }, output_mode: { type: 'string' }, context_lines: { type: 'integer' } }, ['pattern'], true),
   T('files_search_batch', 'Batch search/glob/outline queries.', { queries: { type: 'array' }, max_total_chars: { type: 'integer' } }, ['queries'], true),
   T('files_outline', 'Outline symbols/headings with line numbers.', { path: { type: 'string' }, max_symbols: { type: 'integer' } }, ['path'], true),
-  T('files_read', 'Read a text file slice.', { path: { type: 'string' }, symbol: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' }, line_numbers: { type: 'boolean' } }, ['path'], true),
+  T('files_read', 'Read a text file slice (supports start_line/end_line or offset/limit, plus symbol).', { path: { type: 'string' }, symbol: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' }, offset: { type: 'integer' }, limit: { type: 'integer' }, line_numbers: { type: 'boolean' } }, ['path'], true),
   T('files_read_batch', 'Read up to 10 file slices.', { items: { type: 'array' }, line_numbers: { type: 'boolean' } }, ['items'], true),
   T('files_read_image', 'Read an image as base64 content.', { path: { type: 'string' }, question: { type: 'string' }, ocr: { type: 'boolean' } }, ['path'], true),
   T('files_patch', 'Exact surgical edits, checkpointed.', { path: { type: 'string' }, edits: { type: 'array' }, files: { type: 'array' }, verify: {}, rollback_on_fail: { type: 'boolean' } }),
@@ -352,19 +352,24 @@ export async function nativeCall(name, args = {}) {
       const abs = jail(args.path);
       if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.path}` };
       if (statSync(abs).isDirectory()) return { ok: false, error: `path is a directory: ${args.path}` };
-      let start = args.start_line || 1;
-      let end = args.end_line || 200;
+      let start = Math.max(Number(args.start_line ?? args.offset) || 1, 1);
+      let end = args.end_line != null
+        ? Number(args.end_line)
+        : (args.limit != null ? start + Math.max(Number(args.limit), 1) - 1 : start + 199);
       if (args.symbol) {
         const sym = outlineOf(abs).find((s) => s.name === args.symbol || s.text.includes(args.symbol));
         if (!sym) return { ok: false, error: `symbol not found: ${args.symbol}` };
         start = sym.line;
-        end = args.end_line || (start + 120);
+        end = args.end_line != null ? Number(args.end_line) : (start + 120);
       }
       return readSlice(abs, start, end, !!args.line_numbers);
     }
     case 'files_read_batch': {
-      const items = (args.items || []).slice(0, 10).map((it) =>
-        readSlice(jail(it.path), it.start_line || 1, it.end_line || 120, !!(it.line_numbers ?? args.line_numbers)));
+      const items = (args.items || []).slice(0, 10).map((it) => {
+        const s = Math.max(Number(it.start_line ?? it.offset) || 1, 1);
+        const e = it.end_line != null ? Number(it.end_line) : (it.limit != null ? s + Math.max(Number(it.limit), 1) - 1 : s + 119);
+        return readSlice(jail(it.path), s, e, !!(it.line_numbers ?? args.line_numbers));
+      });
       return { ok: true, items };
     }
     case 'files_read_image': {
@@ -385,9 +390,13 @@ export async function nativeCall(name, args = {}) {
       return { ok: true, path: rel(abs), bytes: Buffer.byteLength(String(args.content ?? '')), checkpoint: cp };
     }
     case 'files_patch': {
-      const batches = args.files || [{ path: args.path, edits: args.edits }];
+      const batches = Array.isArray(args.files) && args.files.length ? args.files : [{ path: args.path, edits: args.edits }];
+      if (!batches.length || batches.some((b) => !b?.path || !Array.isArray(b.edits) || b.edits.length === 0)) {
+        return { ok: false, error: 'files_patch requires non-empty edits array' };
+      }
       const cp = checkpoint(batches.map((b) => b.path), 'files_patch');
       const done = [];
+      let appliedEdits = 0;
       for (const b of batches) {
         const abs = jail(b.path);
         if (!existsSync(abs)) {
@@ -395,15 +404,26 @@ export async function nativeCall(name, args = {}) {
           return { ok: false, error: `file not found: ${b.path}`, rolled_back: true, checkpoint: cp };
         }
         let text = readFileSync(abs, 'utf8');
-        for (const e of b.edits || []) {
-          if (!text.includes(e.target)) {
+        for (const e of b.edits) {
+          const target = e?.target ?? e?.old_string ?? e?.oldText ?? e?.search;
+          const replacement = e?.replacement ?? e?.new_string ?? e?.newText ?? e?.replace;
+          if (typeof target !== 'string' || !target.length || typeof replacement !== 'string') {
+            checkpoints({ action: 'restore', cp_id: cp });
+            return { ok: false, error: `invalid edit in ${b.path}: target and replacement strings required`, rolled_back: true, checkpoint: cp };
+          }
+          if (!text.includes(target)) {
             checkpoints({ action: 'restore', cp_id: cp });
             return { ok: false, error: `target not found in ${b.path}`, rolled_back: true, checkpoint: cp };
           }
-          text = e.replace_all ? text.split(e.target).join(e.replacement) : text.replace(e.target, e.replacement);
+          text = e.replace_all ? text.split(target).join(replacement) : text.replace(target, replacement);
+          appliedEdits++;
         }
         writeFileSync(abs, text);
         done.push(rel(abs));
+      }
+      if (appliedEdits === 0) {
+        checkpoints({ action: 'restore', cp_id: cp });
+        return { ok: false, error: 'no edits applied', rolled_back: true, checkpoint: cp };
       }
       if (args.verify) {
         const vCmd = typeof args.verify === 'string' ? args.verify : String(args.verify.command || '');

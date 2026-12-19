@@ -52,6 +52,16 @@ try {
   assert.equal(symData.ok, true);
   assert.ok(symData.content.includes('function loadToken'), 'files_read symbol lookup works');
 
+  const offRead = await call('tools/call', { name: 'files_read', arguments: { path: '.agents/mcp/omnibridge/omnibridge.mjs', offset: 13, limit: 3, line_numbers: true } });
+  const offData = JSON.parse(offRead.result.content[0].text);
+  assert.equal(offData.ok, true);
+  assert.ok(offData.content.startsWith('L13:'), `files_read offset=13 should start at L13, got: ${offData.content.slice(0, 20)}`);
+
+  const emptyPatch = await call('tools/call', { name: 'files_patch', arguments: { path: '.agents/mcp/omnibridge/package.json', edits: [] } });
+  assert.equal(emptyPatch.result.isError, true, 'files_patch empty edits must fail');
+  const missPatch = await call('tools/call', { name: 'files_patch', arguments: { path: '.agents/mcp/omnibridge/package.json', edits: [{ target: '__NO_SUCH_TARGET__', replacement: 'x' }] } });
+  assert.equal(missPatch.result.isError, true, 'files_patch missing target must fail');
+
   const searchFiles = await call('tools/call', { name: 'files_search', arguments: { path: '.agents/mcp/omnibridge', pattern: 'VERSION', output_mode: 'files_with_matches' } });
   const searchFilesData = JSON.parse(searchFiles.result.content[0].text);
   assert.ok(searchFilesData.matches.some((m) => m.endsWith('omnibridge.mjs')), 'files_search files_with_matches works');
