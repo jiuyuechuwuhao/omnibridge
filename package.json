@@ -1,6 +1,6 @@
 {
   "name": "omnibridge",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "One integrated MCP for cloud agents without local tools: files, shell, jobs, checkpoints, memory, Feishu report.",
   "type": "module",
   "license": "MIT",

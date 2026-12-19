@@ -41,6 +41,7 @@ Query `tools/list` or `workspace_spec` at runtime for the authoritative list and
 - Office & Docs: `office_cli` (`.pptx`/`.docx`/`.xlsx` create/query/edit/batch/validate, checkpointed),
   `doc_convert` (`pandoc` + headless LibreOffice `soffice` to PDF)
 - PDF: `pdf_tool` (`liteparse_parse`, `liteparse_screenshot`, `pdftotext`, `pdftoppm`, `pdfinfo`, `mutool`)
+- Browser & Desktop (Computer Use): `browser_verify` (Playwright Chrome: goto, click/fill/press/wait/eval, screenshot, console/page errors), `desktop_control` (macOS `screencapture` / `cliclick` / `osascript`: screenshot, click, move, type, key, hotkey, window_list)
 - Notes: `obsidian_search`, `obsidian_read` (returns `bytes`, `mtime`, `sha256`, slice metadata),
   `obsidian_write`, `obsidian_patch` (checkpointed; returns `bytes`, `mtime`, `sha256`),
   `obsidian_cli` (write/property/render screenshot+DOM verification)
@@ -263,13 +264,12 @@ If a cloud seat suddenly gets `empty reply` (especially after a Mac reboot):
 
 Optional: install `lark-cli` for the Feishu tools, `gh` for `gh_cli`, `officecli` for `office_cli`, `pandoc` / LibreOffice (`soffice`) for `doc_convert`, `liteparse` / Poppler (`pdftotext`, `pdftoppm`, `pdfinfo`) / `mutool` for `pdf_tool`, and keep an Obsidian vault at `~/Obsidian` for the notes tools. Everything else works without them.
 
-## Known Issues (v2.4.0)
+## Known Issues (v2.6.0)
 
 1. **Cloud round-trip latency (~6.5–8.5s per call)**: HTTP `keepAlive` does not eliminate per-call overhead for cloud clients that spawn a new request/process per tool call. Use `batch_call` to merge small calls; do not use local `5ms` benchmarks to represent cloud latency.
 2. **`feishu_search` OAuth scope**: Full cross-chat search requires the `search:message` user scope (`lark-cli auth login --scope "search:message"`). Without it, OmniBridge falls back to filtering the latest 50 messages when `chat_id` is provided.
-3. **Concurrent HTTP response capture**: `omnibridge.mjs` currently uses a module-level `capture` array for HTTP responses; two simultaneous HTTP requests could interleave responses (scheduled to be refactored to per-request capture).
-4. **Startup-only proxy detection**: `detectMacProxyEnv()` reads `scutil --proxy` once at process startup; changing Clash/system proxy mid-run requires restarting OmniBridge, and some setups only populate `https_proxy`.
-5. **AWS Quick reload timing**: Local `stdio` clients (such as AWS Quick) must be restarted between tasks to pick up `v2.4.0`.
+3. **Startup-only proxy detection**: `detectMacProxyEnv()` reads `scutil --proxy` once at process startup; changing Clash/system proxy mid-run requires restarting OmniBridge, and some setups only populate `https_proxy`.
+4. **AWS Quick reload timing**: Local `stdio` clients (such as AWS Quick) must be restarted between tasks to pick up new versions.
 
 ## Sync Local & GitHub
 

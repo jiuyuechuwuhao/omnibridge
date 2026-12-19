@@ -29,12 +29,12 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.5.0');
-  assert.equal(health.tool_count, 42);
+  assert.equal(health.version, '2.6.0');
+  assert.equal(health.tool_count, 44);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
   const specData = JSON.parse(spec.result.content[0].text);
-  assert.equal(specData.tools.length, 42, `workspace_spec expected 42 tools, got ${specData.tools.length}`);
+  assert.equal(specData.tools.length, 44, `workspace_spec expected 44 tools, got ${specData.tools.length}`);
   assert.ok(specData.path_conventions?.obsidian, 'workspace_spec includes path_conventions');
 
   const listRes = await call('tools/call', { name: 'files_list', arguments: { path: '.agents/mcp/omnibridge', depth: 1 } });
@@ -61,8 +61,8 @@ try {
 
   const tools = await call('tools/list');
   const names = new Set(tools.result.tools.map((t) => t.name));
-  assert.equal(tools.result.tools.length, 42, `expected 42 tools, got ${tools.result.tools.length}`);
-  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call']) {
+  assert.equal(tools.result.tools.length, 44, `expected 44 tools, got ${tools.result.tools.length}`);
+  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call', 'browser_verify', 'desktop_control']) {
     assert.ok(names.has(req), `missing tool ${req}`);
   }
 
@@ -173,7 +173,24 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list' }),
   });
   const oauthList = await oauthListRes.json();
-  assert.equal(oauthList.result.tools.length, 42, 'OAuth access_token tools/list returns 42');
+  assert.equal(oauthList.result.tools.length, 44, 'OAuth access_token tools/list returns 44');
+
+  // Concurrent HTTP requests isolation check (4 parallel requests with distinct IDs)
+  const conc = await Promise.all([101, 102, 103, 104].map((rid) =>
+    fetch('http://127.0.0.1:8793/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: rid, method: 'tools/call', params: { name: 'shell_exec', arguments: { command: `sleep 0.1 && echo conc_${rid}` } } }),
+    }).then((r) => r.json())
+  ));
+  for (const [idx, rid] of [101, 102, 103, 104].entries()) {
+    assert.equal(conc[idx].id, rid, `concurrent response id mismatch for ${rid}`);
+    assert.ok(conc[idx].result.content[0].text.includes(`conc_${rid}`), `concurrent response payload mismatch for ${rid}`);
+  }
+
+  // desktop_control window_list smoke check
+  const winRes = await call('tools/call', { name: 'desktop_control', arguments: { action: 'window_list' } });
+  assert.equal(winRes.result.isError, false, 'desktop_control window_list ok');
 
   // Negative security checks
   const negs = [
@@ -186,6 +203,8 @@ try {
     ['obsidian_write', { path: '../../.ssh/test.md', content: 'x' }],
     ['batch_call', { calls: [{ name: 'batch_call', arguments: { calls: [] } }] }],
     ['exec_tool', { tool: 'rm_rf' }],
+    ['browser_verify', { url: 'file:///etc/passwd' }],
+    ['desktop_control', { action: 'evil_action' }],
   ];
   for (const [name, args] of negs) {
     const r = await call('tools/call', { name, arguments: args });

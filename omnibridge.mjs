@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.5.0';
+const VERSION = '2.6.0';
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
 const LARK_CLI = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
@@ -302,12 +302,11 @@ async function localCall(name, args) {
   return { ok: false, error: `unknown local tool ${name}` };
 }
 
-let capture = null;
-function send(obj) { if (capture) { capture.push(obj); return; } process.stdout.write(JSON.stringify(obj) + '\n'); }
-function result(id, value) { send({ jsonrpc: '2.0', id, result: value }); }
-function rpcError(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
-function toolText(id, text, isError = false) {
-  result(id, { content: [{ type: 'text', text }], isError });
+function stdoutReply(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+function sendResult(reply, id, value) { reply({ jsonrpc: '2.0', id, result: value }); }
+function sendRpcError(reply, id, code, message) { reply({ jsonrpc: '2.0', id, error: { code, message } }); }
+function sendToolText(reply, id, text, isError = false) {
+  sendResult(reply, id, { content: [{ type: 'text', text }], isError });
 }
 
 async function upstream(msg) {
@@ -362,21 +361,21 @@ function audit(tool, ok) {
     appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), tool, ok }) + '\n');
   } catch {}
 }
-async function handle(msg) {
+async function handle(msg, reply = stdoutReply) {
   const { id, method, params } = msg;
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
   try {
-    if (method === 'ping') { if (hasId) result(id, {}); return; }
+    if (method === 'ping') { if (hasId) sendResult(reply, id, {}); return; }
     if (typeof method === 'string' && method.startsWith('notifications/')) {
       upstream(msg).catch(() => {});
       return;
     }
     if (method === 'tools/call' && (LOCAL_NAMES.has(params?.name) || NATIVE_NAMES.has(params?.name))) {
       const r = await dispatchTool(params.name, params?.arguments || {});
-      return toolText(id, JSON.stringify(r), r.ok === false);
+      return sendToolText(reply, id, JSON.stringify(r), r.ok === false);
     }
     if (method === 'initialize') {
-      return result(id, {
+      return sendResult(reply, id, {
         protocolVersion: params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'omnibridge', version: VERSION },
@@ -384,11 +383,11 @@ async function handle(msg) {
       });
     }
     if (method === 'tools/list') {
-      return result(id, { tools: [...NATIVE_TOOLS, ...LOCAL_TOOLS] });
+      return sendResult(reply, id, { tools: [...NATIVE_TOOLS, ...LOCAL_TOOLS] });
     }
     const resp = await upstream(msg);
     if (!hasId) return;
-    if (!resp) return rpcError(id, -32603, 'Empty upstream response');
+    if (!resp) return sendRpcError(reply, id, -32603, 'Empty upstream response');
     if (method === 'initialize' && resp.result) {
       resp.result.serverInfo = { name: 'omnibridge', version: '1.0.0' };
       resp.result.instructions = `${resp.result.instructions || ''}\nOmniBridge adds feishu_report(chat_id, text): the target Feishu conversation is named in each dispatch, never hardcoded. Report at start, midpoint, and completion of every task, and cite the returned message_id.`.trim();
@@ -397,9 +396,9 @@ async function handle(msg) {
       const have = new Set(resp.result.tools.map((t) => t.name));
       resp.result.tools = [...resp.result.tools, ...LOCAL_TOOLS.filter((t) => !have.has(t.name))];
     }
-    send(resp);
+    reply(resp);
   } catch (e) {
-    if (hasId) rpcError(id, -32603, `OmniBridge error: ${e?.message || e}`);
+    if (hasId) sendRpcError(reply, id, -32603, `OmniBridge error: ${e?.message || e}`);
   }
 }
 
@@ -546,10 +545,8 @@ if (process.argv.includes('--http')) {
       let msg;
       try { msg = JSON.parse(body); } catch { res.writeHead(400); return res.end(); }
       const out = [];
-      capture = out;
-      try {
-        for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m);
-      } finally { capture = null; }
+      const reply = (obj) => out.push(obj);
+      for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m, reply);
       if (!out.length) { res.writeHead(202); return res.end(); }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(out.length === 1 ? out[0] : out));

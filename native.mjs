@@ -298,6 +298,8 @@ export const NATIVE_TOOLS = [
   T('office_cli', 'Create, inspect, query, validate, and edit .pptx/.docx/.xlsx via officecli. Writes are checkpointed.', { command: { type: 'string' }, file: { type: 'string' }, args: { type: 'array' }, json: { type: 'boolean' }, timeout_sec: { type: 'integer' } }, ['command']),
   T('doc_convert', 'Convert documents via pandoc (Markdown/DOCX/PPTX/HTML/LaTeX) or soffice_pdf (headless LibreOffice to PDF).', { engine: { type: 'string', enum: ['pandoc', 'soffice_pdf'] }, input: { type: 'string' }, output: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['engine', 'input']),
   T('pdf_tool', 'Extract text/metadata/images or render pages from PDF/documents via liteparse, pdftotext, pdftoppm, pdfinfo, or mutool.', { action: { type: 'string', enum: ['liteparse_parse', 'liteparse_screenshot', 'pdftotext', 'pdftoppm', 'pdfinfo', 'mutool'] }, file: { type: 'string' }, output: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['action', 'file']),
+  T('browser_verify', 'Drive Chrome via Playwright to open a URL, run optional click/fill/press/wait/eval actions, capture screenshot, and collect console/page errors.', { url: { type: 'string' }, out: { type: 'string' }, actions: { type: 'array' }, viewport: { type: 'object' }, wait_until: { type: 'string', enum: ['networkidle', 'load', 'domcontentloaded'] }, timeout_ms: { type: 'integer' } }, ['url']),
+  T('desktop_control', 'macOS desktop Computer Use: screenshot, click, move, type, key, hotkey, window_list via screencapture/cliclick/osascript.', { action: { type: 'string', enum: ['screenshot', 'click', 'move', 'type', 'key', 'hotkey', 'window_list'] }, path: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, button: { type: 'string', enum: ['left', 'right', 'double'] }, text: { type: 'string' }, key: { type: 'string' }, keys: { type: 'array' } }, ['action']),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -689,6 +691,107 @@ export async function nativeCall(name, args = {}) {
         r = await run(resolveBin('mutool'), [...extraArgs, absFile], dirname(absFile), timeoutSec);
       }
       return { ok: r.ok, exit_code: r.exit_code, action, file: rel(absFile), output: absOut ? rel(absOut) : null, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'browser_verify': {
+      const url = String(args.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url must start with http:// or https://' };
+      const outAbs = jail(args.out || '.omnibridge/browser_verify.png');
+      mkdirSync(dirname(outAbs), { recursive: true });
+      const pyBin = existsSync(join(HOME, '.browser-use-env', 'bin', 'python3'))
+        ? join(HOME, '.browser-use-env', 'bin', 'python3')
+        : resolveBin('python3');
+      const cfg = {
+        url,
+        out: outAbs,
+        actions: Array.isArray(args.actions) ? args.actions : [],
+        viewport: args.viewport || { width: 1440, height: 900 },
+        wait_until: args.wait_until || 'networkidle',
+        timeout_ms: Math.min(Math.max(Number(args.timeout_ms) || 45000, 1000), 120000),
+      };
+      const pyScript = `
+import json, os
+from playwright.sync_api import sync_playwright
+cfg = json.loads(os.environ['OMNIBRIDGE_BROWSER_CFG'])
+msgs, errs = [], []
+with sync_playwright() as p:
+  b = p.chromium.launch(channel='chrome')
+  pg = b.new_page(viewport=cfg['viewport'])
+  pg.on('console', lambda m: msgs.append(f"{m.type}:{m.text}"))
+  pg.on('pageerror', lambda e: errs.append(str(e)))
+  r = pg.goto(cfg['url'], wait_until=cfg['wait_until'], timeout=cfg['timeout_ms'])
+  for a in cfg['actions']:
+    t = a.get('type')
+    if t == 'click': pg.click(a['selector'], timeout=15000)
+    elif t == 'fill': pg.fill(a['selector'], str(a.get('text', '')), timeout=15000)
+    elif t == 'press': pg.press(a['selector'], str(a.get('key', 'Enter')), timeout=15000)
+    elif t == 'wait': pg.wait_for_timeout(int(a.get('ms', 500)))
+    elif t == 'eval': pg.evaluate(str(a.get('script', '')))
+  pg.screenshot(path=cfg['out'])
+  print(json.dumps({'ok': True, 'status': r.status if r else None, 'title': pg.title(), 'url': pg.url, 'shot': cfg['out'], 'console': msgs[:100], 'page_errors': errs[:50]}, ensure_ascii=False))
+  b.close()
+`;
+      const r = await new Promise((res) => {
+        execFile(pyBin, ['-c', pyScript], {
+          cwd: HOME,
+          env: { ...EXEC_ENV, OMNIBRIDGE_BROWSER_CFG: JSON.stringify(cfg) },
+          timeout: Math.ceil(cfg.timeout_ms / 1000) + 30_000,
+          maxBuffer: 8 * 1024 * 1024,
+        }, (err, stdout, stderr) => res({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+      });
+      if (r.ok) {
+        try {
+          const parsed = JSON.parse(r.stdout.trim());
+          return { ...parsed, shot: rel(outAbs) };
+        } catch {}
+      }
+      return { ok: false, stdout: r.stdout.slice(0, 4000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'desktop_control': {
+      const action = String(args.action || '');
+      if (action === 'screenshot') {
+        const abs = jail(args.path || '.omnibridge/desktop_shot.png');
+        mkdirSync(dirname(abs), { recursive: true });
+        const r = await run('/usr/sbin/screencapture', ['-x', abs], HOME, 15);
+        return r.ok ? { ok: true, path: rel(abs), bytes: statSync(abs).size } : { ok: false, error: r.stderr || r.stdout };
+      }
+      const cliclick = resolveBin('cliclick');
+      if (action === 'click') {
+        const x = Number(args.x), y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'x and y numbers required' };
+        const prefix = args.button === 'right' ? 'rc' : args.button === 'double' ? 'dc' : 'c';
+        const r = await run(cliclick, [`${prefix}:${Math.round(x)},${Math.round(y)}`], HOME, 10);
+        return { ok: r.ok, action, x: Math.round(x), y: Math.round(y), stderr: r.stderr };
+      }
+      if (action === 'move') {
+        const x = Number(args.x), y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, error: 'x and y numbers required' };
+        const r = await run(cliclick, [`m:${Math.round(x)},${Math.round(y)}`], HOME, 10);
+        return { ok: r.ok, action, x: Math.round(x), y: Math.round(y), stderr: r.stderr };
+      }
+      if (action === 'type') {
+        const r = await run(cliclick, [`t:${String(args.text || '')}`], HOME, 15);
+        return { ok: r.ok, action, stderr: r.stderr };
+      }
+      if (action === 'key') {
+        const r = await run(cliclick, [`kp:${String(args.key || '')}`], HOME, 10);
+        return { ok: r.ok, action, stderr: r.stderr };
+      }
+      if (action === 'hotkey') {
+        const keys = Array.isArray(args.keys) ? args.keys.map(String) : [];
+        if (!keys.length) return { ok: false, error: 'keys array required' };
+        const mainKey = keys[keys.length - 1];
+        const mods = keys.slice(0, -1).map((m) => `${m} down`).join(', ');
+        const script = mods
+          ? `tell application "System Events" to keystroke "${mainKey.replace(/"/g, '\\"')}" using {${mods}}`
+          : `tell application "System Events" to keystroke "${mainKey.replace(/"/g, '\\"')}"`;
+        const r = await run('/usr/bin/osascript', ['-e', script], HOME, 10);
+        return { ok: r.ok, action, keys, stderr: r.stderr };
+      }
+      if (action === 'window_list') {
+        const r = await run('/usr/bin/osascript', ['-e', 'tell application "System Events" to get name of every application process whose visible is true'], HOME, 10);
+        return { ok: r.ok, windows: r.stdout.split(',').map((s) => s.trim()).filter(Boolean), stderr: r.stderr };
+      }
+      return { ok: false, error: `unsupported desktop_control action: ${action}` };
     }
     case 'proc_manage': return proc(args);
     default: return { ok: false, error: `unknown native tool ${name}` };
