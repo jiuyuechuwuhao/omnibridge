@@ -557,12 +557,11 @@ if (process.argv.includes('--http')) {
           delete OAUTH_STORE.refresh[rt];
           const accessToken = randomBytes(32).toString('hex');
           const refreshToken = randomBytes(32).toString('hex');
-          const now = Date.now();
-          OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: now + 2592000 * 1000 };
-          OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: now + 15552000 * 1000 };
+          OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: null };
+          OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: null };
           saveOAuthStore();
           res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-          return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer', expires_in: 2592000 }));
+          return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer' }));
         }
         if (p.grant_type !== 'authorization_code') {
           res.writeHead(400, { 'content-type': 'application/json' });
@@ -582,12 +581,11 @@ if (process.argv.includes('--http')) {
         }
         const accessToken = randomBytes(32).toString('hex');
         const refreshToken = randomBytes(32).toString('hex');
-        const now = Date.now();
-        OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: now + 2592000 * 1000 };
-        OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: now + 15552000 * 1000 };
+        OAUTH_STORE.access[accessToken] = { client_id: clientId, expires_at: null };
+        OAUTH_STORE.refresh[refreshToken] = { client_id: clientId, expires_at: null };
         saveOAuthStore();
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer', expires_in: 2592000 }));
+        return res.end(JSON.stringify({ access_token: accessToken, refresh_token: refreshToken, token_type: 'Bearer' }));
       });
     }
 
