@@ -325,6 +325,9 @@ export const NATIVE_TOOLS = [
   T('image_resize', 'Resize or crop image via macOS sips.', { file: { type: 'string' }, max_dim: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, out: { type: 'string' } }, ['file']),
   T('system_status', 'macOS system status snapshot: CPU, memory, disk, battery (top/vm_stat/df/pmset).', {}, [], true),
   T('net_diag', 'Network & proxy diagnostics: scutil --proxy, DNS, and optional host:port TCP/HTTP check.', { host: { type: 'string' }, port: { type: 'integer' } }, [], true),
+  T('ax_snapshot', 'Capture Accessibility (AX) tree JSON snapshot of an app window (default frontmost app): role, title, value, pos, size, actions.', { app: { type: 'string' }, max_nodes: { type: 'integer' } }, [], true),
+  T('ax_click', 'Click/press an Accessibility element by role and title/name in an app (background AXPress without stealing focus).', { app: { type: 'string' }, role: { type: 'string' }, title: { type: 'string' }, index: { type: 'integer' } }, []),
+  T('ax_set_value', 'Set AXValue on an Accessibility element by role and title/name in an app.', { app: { type: 'string' }, role: { type: 'string' }, title: { type: 'string' }, value: { type: 'string' }, index: { type: 'integer' } }, ['value']),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -345,6 +348,104 @@ export async function nativeCall(name, args = {}) {
       if ((args.include || []).includes('tree')) out.tree = walk(HOME, 1).slice(0, args.tree_max_entries || 60);
       if ((args.include || []).includes('ports')) out.ports = (await shellRun("lsof -nP -iTCP -sTCP:LISTEN | head -30", HOME)).stdout;
       return out;
+    }
+    case 'ax_snapshot': {
+      const appName = String(args.app || '').trim();
+      const maxNodes = Math.min(Math.max(Number(args.max_nodes) || 80, 5), 250);
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const maxN = ${maxNodes};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+if (!proc || !proc.exists()) { JSON.stringify({ ok: false, error: "process not found" }); }
+else if (proc.windows.length === 0) { JSON.stringify({ ok: false, error: "no open windows for " + proc.name() }); }
+else {
+  const win = proc.windows[0];
+  const all = win.entireContents();
+  const nodes = [];
+  for (let i = 0; i < all.length && nodes.length < maxN; i++) {
+    const e = all[i];
+    let role = "", title = "", val = null, pos = null, size = null, acts = [];
+    try { role = e.role(); } catch {}
+    try { title = e.title() || e.name() || e.description() || ""; } catch {}
+    try { val = e.value(); } catch {}
+    try { pos = e.position(); } catch {}
+    try { size = e.size(); } catch {}
+    try { acts = e.actions().map(a => a.name()); } catch {}
+    if (role || title) nodes.push({ index: i, role, title: String(title).slice(0, 120), value: val != null ? String(val).slice(0, 120) : null, pos, size, actions: acts });
+  }
+  JSON.stringify({ ok: true, app: proc.name(), window: win.name(), total_scanned: all.length, count: nodes.length, nodes });
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 20);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_snapshot failed' };
+    }
+    case 'ax_click': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else {
+  try { target.actions.byName("AXPress").perform(); JSON.stringify({ ok: true, action: "AXPress" }); }
+  catch (err) { target.click(); JSON.stringify({ ok: true, action: "click" }); }
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_click failed' };
+    }
+    case 'ax_set_value': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const val = String(args.value ?? '');
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const val = ${JSON.stringify(val)};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else { target.value = val; JSON.stringify({ ok: true, value_set: val }); }`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_set_value failed' };
     }
     case 'files_list': {
       const abs = jail(args.path || '.');
@@ -733,6 +834,104 @@ export async function nativeCall(name, args = {}) {
       if (args.return_base64 !== false && buf.length <= 4 * 1024 * 1024) out.base64 = buf.toString('base64');
       return out;
     }
+    case 'ax_snapshot': {
+      const appName = String(args.app || '').trim();
+      const maxNodes = Math.min(Math.max(Number(args.max_nodes) || 80, 5), 250);
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const maxN = ${maxNodes};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+if (!proc || !proc.exists()) { JSON.stringify({ ok: false, error: "process not found" }); }
+else if (proc.windows.length === 0) { JSON.stringify({ ok: false, error: "no open windows for " + proc.name() }); }
+else {
+  const win = proc.windows[0];
+  const all = win.entireContents();
+  const nodes = [];
+  for (let i = 0; i < all.length && nodes.length < maxN; i++) {
+    const e = all[i];
+    let role = "", title = "", val = null, pos = null, size = null, acts = [];
+    try { role = e.role(); } catch {}
+    try { title = e.title() || e.name() || e.description() || ""; } catch {}
+    try { val = e.value(); } catch {}
+    try { pos = e.position(); } catch {}
+    try { size = e.size(); } catch {}
+    try { acts = e.actions().map(a => a.name()); } catch {}
+    if (role || title) nodes.push({ index: i, role, title: String(title).slice(0, 120), value: val != null ? String(val).slice(0, 120) : null, pos, size, actions: acts });
+  }
+  JSON.stringify({ ok: true, app: proc.name(), window: win.name(), total_scanned: all.length, count: nodes.length, nodes });
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 20);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_snapshot failed' };
+    }
+    case 'ax_click': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else {
+  try { target.actions.byName("AXPress").perform(); JSON.stringify({ ok: true, action: "AXPress" }); }
+  catch (err) { target.click(); JSON.stringify({ ok: true, action: "click" }); }
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_click failed' };
+    }
+    case 'ax_set_value': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const val = String(args.value ?? '');
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const val = ${JSON.stringify(val)};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else { target.value = val; JSON.stringify({ ok: true, value_set: val }); }`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_set_value failed' };
+    }
     case 'media_probe': {
       const abs = jail(args.file);
       if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
@@ -901,6 +1100,104 @@ export async function nativeCall(name, args = {}) {
         out.probe = { host: args.host, port, reachable: r.ok };
       }
       return out;
+    }
+    case 'ax_snapshot': {
+      const appName = String(args.app || '').trim();
+      const maxNodes = Math.min(Math.max(Number(args.max_nodes) || 80, 5), 250);
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const maxN = ${maxNodes};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+if (!proc || !proc.exists()) { JSON.stringify({ ok: false, error: "process not found" }); }
+else if (proc.windows.length === 0) { JSON.stringify({ ok: false, error: "no open windows for " + proc.name() }); }
+else {
+  const win = proc.windows[0];
+  const all = win.entireContents();
+  const nodes = [];
+  for (let i = 0; i < all.length && nodes.length < maxN; i++) {
+    const e = all[i];
+    let role = "", title = "", val = null, pos = null, size = null, acts = [];
+    try { role = e.role(); } catch {}
+    try { title = e.title() || e.name() || e.description() || ""; } catch {}
+    try { val = e.value(); } catch {}
+    try { pos = e.position(); } catch {}
+    try { size = e.size(); } catch {}
+    try { acts = e.actions().map(a => a.name()); } catch {}
+    if (role || title) nodes.push({ index: i, role, title: String(title).slice(0, 120), value: val != null ? String(val).slice(0, 120) : null, pos, size, actions: acts });
+  }
+  JSON.stringify({ ok: true, app: proc.name(), window: win.name(), total_scanned: all.length, count: nodes.length, nodes });
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 20);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_snapshot failed' };
+    }
+    case 'ax_click': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else {
+  try { target.actions.byName("AXPress").perform(); JSON.stringify({ ok: true, action: "AXPress" }); }
+  catch (err) { target.click(); JSON.stringify({ ok: true, action: "click" }); }
+}`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_click failed' };
+    }
+    case 'ax_set_value': {
+      const appName = String(args.app || '').trim();
+      const role = String(args.role || '').trim();
+      const title = String(args.title || '').trim();
+      const idx = args.index != null ? Number(args.index) : null;
+      const val = String(args.value ?? '');
+      const jxa = `
+const se = Application("System Events");
+const appName = ${JSON.stringify(appName)};
+const role = ${JSON.stringify(role)};
+const title = ${JSON.stringify(title)};
+const idx = ${idx === null ? 'null' : idx};
+const val = ${JSON.stringify(val)};
+const proc = appName ? se.processes.byName(appName) : se.processes.whose({ frontmost: true })[0];
+const win = proc.windows[0];
+const all = win.entireContents();
+let target = null;
+if (idx !== null && all[idx]) { target = all[idx]; }
+else {
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    let r = "", t = "";
+    try { r = e.role(); } catch {}
+    try { t = String(e.title() || e.name() || e.description() || ""); } catch {}
+    if ((!role || r === role) && (!title || t.includes(title))) { target = e; break; }
+  }
+}
+if (!target) { JSON.stringify({ ok: false, error: "element not found" }); }
+else { target.value = val; JSON.stringify({ ok: true, value_set: val }); }`;
+      const r = await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], HOME, 15);
+      if (r.ok) { try { return JSON.parse(r.stdout); } catch {} }
+      return { ok: false, error: r.stderr || r.stdout || 'ax_set_value failed' };
     }
     case 'obsidian_read': {
       let vault, abs;
