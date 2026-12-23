@@ -319,6 +319,13 @@ export const NATIVE_TOOLS = [
   T('notes_append', 'Append text to an Apple Note (or create if missing).', { title: { type: 'string' }, body: { type: 'string' } }, ['title', 'body']),
   T('cli_registry', 'List installed/allowlisted local CLI tools and their availability.', {}, [], true),
   T('cli_run', 'Run an allowlisted read-only/safe local CLI tool.', { cli: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' } }, ['cli']),
+  T('shortcuts_list', 'List macOS Shortcuts via shortcuts list.', {}, [], true),
+  T('shortcuts_run', 'Run a macOS Shortcut by name with optional input and timeout.', { name: { type: 'string' }, input: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['name']),
+  T('window_manage', 'Manage macOS app windows via osascript: list, focus, move, resize, tile (left/right/full).', { action: { type: 'string', enum: ['list', 'focus', 'move', 'resize', 'tile'] }, app: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, side: { type: 'string', enum: ['left', 'right', 'full'] } }, ['action']),
+  T('image_convert', 'Convert image format (jpeg/png/webp/heic/tiff/bmp) via macOS sips.', { file: { type: 'string' }, format: { type: 'string' }, out: { type: 'string' } }, ['file', 'format']),
+  T('image_resize', 'Resize or crop image via macOS sips.', { file: { type: 'string' }, max_dim: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, out: { type: 'string' } }, ['file']),
+  T('system_status', 'macOS system status snapshot: CPU, memory, disk, battery (top/vm_stat/df/pmset).', {}, [], true),
+  T('net_diag', 'Network & proxy diagnostics: scutil --proxy, DNS, and optional host:port TCP/HTTP check.', { host: { type: 'string' }, port: { type: 'integer' } }, [], true),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -808,6 +815,92 @@ export async function nativeCall(name, args = {}) {
       const cwd = jail(args.cwd || '.');
       const r = await run(resolveBin(cli), (args.args || []).map(String), cwd, 30);
       return { ok: r.ok, cli, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'shortcuts_list': {
+      const r = await run('/usr/bin/shortcuts', ['list'], HOME, 15);
+      const shortcuts = r.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+      return { ok: r.ok, count: shortcuts.length, shortcuts, stderr: r.stderr || undefined };
+    }
+    case 'shortcuts_run': {
+      const name = String(args.name || '').trim();
+      if (!name) return { ok: false, error: 'name is required' };
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 120);
+      const scArgs = ['run', name];
+      if (args.input != null) scArgs.push('--input-path', String(args.input));
+      const r = await run('/usr/bin/shortcuts', scArgs, HOME, timeoutSec);
+      return { ok: r.ok, name, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'window_manage': {
+      const act = String(args.action || '');
+      const app = String(args.app || '').replace(/"/g, '\\"');
+      let script = '';
+      if (act === 'list') {
+        script = 'tell application "System Events" to get name of every application process whose visible is true';
+      } else if (act === 'focus') {
+        if (!app) return { ok: false, error: 'app is required' };
+        script = `tell application "${app}" to activate`;
+      } else if (act === 'move') {
+        if (!app) return { ok: false, error: 'app is required' };
+        script = `tell application "System Events" to tell process "${app}" to set position of window 1 to {${Number(args.x) || 0}, ${Number(args.y) || 0}}`;
+      } else if (act === 'resize') {
+        if (!app) return { ok: false, error: 'app is required' };
+        script = `tell application "System Events" to tell process "${app}" to set size of window 1 to {${Number(args.width) || 1200}, ${Number(args.height) || 800}}`;
+      } else if (act === 'tile') {
+        if (!app) return { ok: false, error: 'app is required' };
+        const side = args.side || 'left';
+        const rect = side === 'right' ? '{720, 25, 720, 875}' : side === 'full' ? '{0, 25, 1440, 875}' : '{0, 25, 720, 875}';
+        script = `tell application "System Events" to tell process "${app}"
+          set position of window 1 to {item 1 of ${rect}, item 2 of ${rect}}
+          set size of window 1 to {item 3 of ${rect}, item 4 of ${rect}}
+        end tell`;
+      } else {
+        return { ok: false, error: `unsupported window_manage action: ${act}` };
+      }
+      const r = await run('/usr/bin/osascript', ['-e', script], HOME, 10);
+      return act === 'list'
+        ? { ok: r.ok, windows: r.stdout.split(',').map((s) => s.trim()).filter(Boolean), stderr: r.stderr || undefined }
+        : { ok: r.ok, action: act, app: args.app, stderr: r.stderr || undefined };
+    }
+    case 'image_convert': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const fmt = String(args.format || 'jpeg').toLowerCase();
+      const outAbs = jail(args.out || `${abs.replace(/\.[^.]+$/, '')}.${fmt === 'jpeg' ? 'jpg' : fmt}`);
+      mkdirSync(dirname(outAbs), { recursive: true });
+      const r = await run('/usr/bin/sips', ['-s', 'format', fmt, abs, '--out', outAbs], HOME, 20);
+      return r.ok ? { ok: true, out: rel(outAbs), bytes: statSync(outAbs).size } : { ok: false, error: r.stderr || r.stdout };
+    }
+    case 'image_resize': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const outAbs = jail(args.out || abs);
+      mkdirSync(dirname(outAbs), { recursive: true });
+      const sipsArgs = args.max_dim
+        ? ['-Z', String(Number(args.max_dim)), abs, '--out', outAbs]
+        : ['-z', String(Number(args.height) || 800), String(Number(args.width) || 800), abs, '--out', outAbs];
+      const r = await run('/usr/bin/sips', sipsArgs, HOME, 20);
+      return r.ok ? { ok: true, out: rel(outAbs), bytes: statSync(outAbs).size } : { ok: false, error: r.stderr || r.stdout };
+    }
+    case 'system_status': {
+      const [cpu, vm, disk, batt] = await Promise.all([
+        run('/usr/bin/top', ['-l', '1', '-n', '0'], HOME, 10),
+        run('/usr/bin/vm_stat', [], HOME, 5),
+        run('/bin/df', ['-h', '/'], HOME, 5),
+        run('/usr/bin/pmset', ['-g', 'batt'], HOME, 5),
+      ]);
+      const cpuLine = cpu.stdout.split('\n').find((l) => l.includes('CPU usage')) || '';
+      const diskLine = disk.stdout.split('\n')[1] || '';
+      return { ok: true, cpu: cpuLine.trim(), disk: diskLine.trim(), battery: batt.stdout.trim(), vm_stat_head: vm.stdout.split('\n').slice(0, 6).join(' | ') };
+    }
+    case 'net_diag': {
+      const proxy = await run('/usr/sbin/scutil', ['--proxy'], HOME, 5);
+      const out = { ok: true, proxy_enabled: proxy.stdout.includes('HTTPEnable : 1') || proxy.stdout.includes('HTTPSEnable : 1'), no_proxy: EXEC_ENV.NO_PROXY };
+      if (args.host) {
+        const port = Number(args.port) || 443;
+        const r = await run('/usr/bin/nc', ['-z', '-G', '3', String(args.host), String(port)], HOME, 6);
+        out.probe = { host: args.host, port, reachable: r.ok };
+      }
+      return out;
     }
     case 'obsidian_read': {
       let vault, abs;
