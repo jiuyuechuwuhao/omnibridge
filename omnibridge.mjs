@@ -11,7 +11,10 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.6.0';
+const VERSION = '2.7.0';
+const STARTED_AT = Date.now();
+let activeRequests = 0;
+let draining = false;
 const UPSTREAM = process.env.OMNIBRIDGE_UPSTREAM || 'http://127.0.0.1:8788/mcp';
 const DEFAULT_FEISHU_CHAT_ID = process.env.OMNIBRIDGE_DEFAULT_FEISHU_CHAT_ID || '';
 const LARK_CLI = resolveBin('lark-cli', 'OMNIBRIDGE_LARK_CLI');
@@ -135,9 +138,18 @@ const FEISHU_TOOL = {
 
 const LOCAL_TOOLS = [
   FEISHU_TOOL,
-  { name: 'git_status', description: 'Read-only git snapshot of a repo: branch, HEAD, dirty file count and list, last 5 commits. For supervisor verification without composing shell commands.',
-    inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'Absolute path to the git repo.' } }, required: ['repo'], additionalProperties: false },
+  { name: 'git_status', description: 'Read-only git snapshot of a repo: branch, HEAD, dirty file count and list, last 5 commits.',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string', description: 'Path to the git repo (home-relative or absolute).' } }, required: ['repo'], additionalProperties: false },
     annotations: { title: 'Git Status', readOnlyHint: true } },
+  { name: 'git_diff', description: 'Read-only git diff of a repo.',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string' }, stat: { type: 'boolean' }, ref: { type: 'string' }, path: { type: 'string' } }, required: ['repo'], additionalProperties: false },
+    annotations: { title: 'Git Diff', readOnlyHint: true } },
+  { name: 'git_log', description: 'Read-only git log of a repo.',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string' }, limit: { type: 'integer' }, oneline: { type: 'boolean' } }, required: ['repo'], additionalProperties: false },
+    annotations: { title: 'Git Log', readOnlyHint: true } },
+  { name: 'selftest', description: 'Run internal concurrent stress test and Feishu scope check.',
+    inputSchema: { type: 'object', properties: { concurrency: { type: 'integer', description: 'Concurrent requests, default 8.' } }, additionalProperties: false },
+    annotations: { title: 'Self Test', readOnlyHint: true } },
   { name: 'feishu_read', description: 'Read recent messages from a Feishu conversation named by chat_id via lark-cli im +chat-messages-list. Read-only companion to feishu_report.',
     inputSchema: {
       type: 'object',
@@ -216,13 +228,68 @@ async function dispatchTool(name, args = {}) {
   return r;
 }
 
+const FEISHU_QUEUE_FILE = join(homedir(), '.omnibridge', 'feishu_queue.jsonl');
+function enqueueFeishu(item) {
+  try {
+    mkdirSync(join(homedir(), '.omnibridge'), { recursive: true });
+    appendFileSync(FEISHU_QUEUE_FILE, JSON.stringify({ ...item, queued_at: new Date().toISOString() }) + '\n');
+  } catch {}
+}
+async function flushFeishuQueue() {
+  if (!existsSync(FEISHU_QUEUE_FILE)) return { flushed: 0, remaining: 0 };
+  let lines = [];
+  try { lines = readFileSync(FEISHU_QUEUE_FILE, 'utf8').split('\n').filter(Boolean); } catch { return { flushed: 0, remaining: 0 }; }
+  if (!lines.length) return { flushed: 0, remaining: 0 };
+  const keep = [];
+  let flushed = 0;
+  for (const l of lines) {
+    try {
+      const it = JSON.parse(l);
+      const r = await feishuReportRaw(it.chat_id, it.text, it.opts || {});
+      if (r.ok) flushed++; else keep.push(l);
+    } catch {}
+  }
+  try { writeFileSync(FEISHU_QUEUE_FILE, keep.length ? keep.join('\n') + '\n' : ''); } catch {}
+  return { flushed, remaining: keep.length };
+}
+
 async function localCall(name, args) {
   if (name === 'feishu_report') {
     const chatId = String(args?.chat_id || DEFAULT_FEISHU_CHAT_ID || '').trim();
     const text = String(args?.text || '').trim();
     if (!chatId) return { ok: false, error: 'chat_id is required: name the target Feishu conversation in the dispatch' };
     if (!text) return { ok: false, error: 'text is required' };
-    return feishuReport(chatId, text, { as: args?.as, markdown: args?.markdown });
+    const r = await feishuReportRaw(chatId, text, { as: args?.as, markdown: args?.markdown });
+    if (!r.ok) {
+      enqueueFeishu({ chat_id: chatId, text, opts: { as: args?.as, markdown: args?.markdown } });
+      return { ...r, queued: true };
+    }
+    const q = await flushFeishuQueue();
+    return { ...r, queue_flushed: q.flushed };
+  }
+  if (name === 'git_diff') {
+    const repo = resolveHomePath(args?.repo || '.');
+    const gitArgs = ['diff', ...(args?.stat ? ['--stat'] : []), ...(args?.ref ? [String(args.ref)] : []), ...(args?.path ? ['--', String(args.path)] : [])];
+    const r = await run('git', gitArgs, repo);
+    return { ok: r.ok, repo, diff: r.out.slice(0, 12000), stderr: r.err || undefined };
+  }
+  if (name === 'git_log') {
+    const repo = resolveHomePath(args?.repo || '.');
+    const lim = Math.min(Math.max(Number(args?.limit) || 10, 1), 50);
+    const gitArgs = ['log', args?.oneline !== false ? '--oneline' : '--stat', `-${lim}`];
+    const r = await run('git', gitArgs, repo);
+    return { ok: r.ok, repo, commits: r.out.split('\n').filter(Boolean) };
+  }
+  if (name === 'selftest') {
+    const n = Math.min(Math.max(Number(args?.concurrency) || 8, 2), 24);
+    const t0 = Date.now();
+    const checks = await Promise.all(Array.from({ length: n }, (_, i) =>
+      dispatchTool('shell_exec', { command: `echo selftest_${i}` }).then((res) => ({ i, ok: res.ok && res.stdout.includes(`selftest_${i}`) }))
+    ));
+    const mismatches = checks.filter((c) => !c.ok).length;
+    const scopeRes = await run(LARK_CLI, ['im', '+messages-search', '--as', 'user', '--query', 'ping', '--page-size', '1']);
+    const hasSearchScope = scopeRes.ok || !`${scopeRes.out}${scopeRes.err}`.includes('missing_scope');
+    return { ok: mismatches === 0, concurrency: n, mismatches, elapsed_ms: Date.now() - t0, feishu_search_scope: hasSearchScope };
   }
   if (name === 'git_status') {
     const repo = resolveHomePath(args?.repo || '.');
@@ -315,11 +382,12 @@ async function localCall(name, args) {
       if (c?.name === 'batch_call') return { ok: false, error: 'nested batch_call is forbidden' };
     }
     const runOne = async (c, index) => {
+      const t0 = Date.now();
       try {
         const res = await dispatchTool(String(c?.name || ''), c?.arguments || {});
-        return { index, name: c?.name, ok: res?.ok !== false, result: res };
+        return { index, name: c?.name, ok: res?.ok !== false, elapsed_ms: Date.now() - t0, result: res };
       } catch (e) {
-        return { index, name: c?.name, ok: false, result: { ok: false, error: String(e?.message || e) } };
+        return { index, name: c?.name, ok: false, elapsed_ms: Date.now() - t0, result: { ok: false, error: String(e?.message || e) } };
       }
     };
     let results;
@@ -368,7 +436,7 @@ async function upstream(msg) {
   throw new Error(`Upstream returned unparseable body (HTTP ${res.status})`);
 }
 
-function feishuReport(chatId, text, opts = {}) {
+function feishuReportRaw(chatId, text, opts = {}) {
   return new Promise((resolve) => {
     const cliArgs = ['im', '+messages-send'];
     if (opts.as === 'user' || opts.as === 'bot') cliArgs.push('--as', opts.as);
@@ -458,8 +526,19 @@ if (process.argv.includes('--http')) {
     const issuer = oauthIssuer(req, url);
 
     if (req.method === 'GET' && route.endsWith('/health')) {
+      let queueLen = 0;
+      try { if (existsSync(FEISHU_QUEUE_FILE)) queueLen = readFileSync(FEISHU_QUEUE_FILE, 'utf8').split('\n').filter(Boolean).length; } catch {}
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, name: 'omnibridge', version: VERSION, tool_count: TOOL_COUNT }));
+      return res.end(JSON.stringify({
+        ok: true,
+        name: 'omnibridge',
+        version: VERSION,
+        tool_count: TOOL_COUNT,
+        uptime_sec: Math.round((Date.now() - STARTED_AT) / 1000),
+        active_requests: activeRequests,
+        draining,
+        feishu_queue_len: queueLen,
+      }));
     }
 
     if (req.method === 'GET' && (route === '/.well-known/oauth-authorization-server' || route === '/.well-known/oauth-protected-resource')) {
@@ -602,11 +681,17 @@ if (process.argv.includes('--http')) {
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', async () => {
+      if (draining) { res.writeHead(503, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: 'server_draining' })); }
       let msg;
       try { msg = JSON.parse(body); } catch { res.writeHead(400); return res.end(); }
+      activeRequests++;
       const out = [];
       const reply = (obj) => out.push(obj);
-      for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m, reply);
+      try {
+        for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m, reply);
+      } finally {
+        activeRequests--;
+      }
       if (!out.length) { res.writeHead(202); return res.end(); }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(out.length === 1 ? out[0] : out));
@@ -616,4 +701,14 @@ if (process.argv.includes('--http')) {
   server.headersTimeout = 70_000;
   server.requestTimeout = 360_000;
   server.listen(port, '127.0.0.1', () => console.error(`omnibridge http on 127.0.0.1:${port}`));
+  const shutdown = () => {
+    draining = true;
+    server.close(() => process.exit(0));
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (activeRequests <= 0 || Date.now() - t0 > 15000) { clearInterval(iv); process.exit(0); }
+    }, 100);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

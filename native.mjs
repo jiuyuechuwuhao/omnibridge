@@ -14,6 +14,7 @@ const STATE = join(HOME, '.omnibridge');
 const EXTRA_BIN_DIRS = [
   join(HOME, '.local', 'bin'),
   join(HOME, '.npm-global', 'bin'),
+  join(HOME, '.kimi-code', 'bin'),
   '/opt/homebrew/bin',
   '/usr/local/bin',
   '/usr/bin',
@@ -298,8 +299,26 @@ export const NATIVE_TOOLS = [
   T('office_cli', 'Create, inspect, query, validate, and edit .pptx/.docx/.xlsx via officecli. Writes are checkpointed.', { command: { type: 'string' }, file: { type: 'string' }, args: { type: 'array' }, json: { type: 'boolean' }, timeout_sec: { type: 'integer' } }, ['command']),
   T('doc_convert', 'Convert documents via pandoc (Markdown/DOCX/PPTX/HTML/LaTeX) or soffice_pdf (headless LibreOffice to PDF).', { engine: { type: 'string', enum: ['pandoc', 'soffice_pdf'] }, input: { type: 'string' }, output: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['engine', 'input']),
   T('pdf_tool', 'Extract text/metadata/images or render pages from PDF/documents via liteparse, pdftotext, pdftoppm, pdfinfo, or mutool.', { action: { type: 'string', enum: ['liteparse_parse', 'liteparse_screenshot', 'pdftotext', 'pdftoppm', 'pdfinfo', 'mutool'] }, file: { type: 'string' }, output: { type: 'string' }, args: { type: 'array' }, timeout_sec: { type: 'integer' } }, ['action', 'file']),
-  T('browser_verify', 'Drive Chrome via Playwright to open a URL, run optional click/fill/press/wait/eval actions, capture screenshot, and collect console/page errors.', { url: { type: 'string' }, out: { type: 'string' }, actions: { type: 'array' }, viewport: { type: 'object' }, wait_until: { type: 'string', enum: ['networkidle', 'load', 'domcontentloaded'] }, timeout_ms: { type: 'integer' } }, ['url']),
+  T('browser_verify', 'Drive Chrome via Playwright to open a URL (or serve a local directory), run optional actions, capture screenshot, accessibility snapshot, and console/page errors.', { url: { type: 'string' }, serve_dir: { type: 'string' }, out: { type: 'string' }, actions: { type: 'array' }, viewport: { type: 'object' }, accessibility: { type: 'boolean' }, wait_until: { type: 'string', enum: ['networkidle', 'load', 'domcontentloaded'] }, timeout_ms: { type: 'integer' } }, []),
   T('desktop_control', 'macOS desktop Computer Use: screenshot, click, move, type, key, hotkey, window_list via screencapture/cliclick/osascript.', { action: { type: 'string', enum: ['screenshot', 'click', 'move', 'type', 'key', 'hotkey', 'window_list'] }, path: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, button: { type: 'string', enum: ['left', 'right', 'double'] }, text: { type: 'string' }, key: { type: 'string' }, keys: { type: 'array' } }, ['action']),
+  T('web_read', 'Fetch a web page (with WeChat Official Account mp.weixin.qq.com dedicated parser & direct bypass of proxy) and convert to clean Markdown, returning structured failure reasons.', { url: { type: 'string' }, max_chars: { type: 'integer' }, timeout_sec: { type: 'integer' } }, ['url'], true),
+  T('search_content', 'Structured regex/text search via rg (auto-falls back to grep if rg is missing).', { pattern: { type: 'string' }, path: { type: 'string' }, glob: { type: 'string' }, case_sensitive: { type: 'boolean' }, max_results: { type: 'integer' } }, ['pattern'], true),
+  T('search_files', 'Structured file finder via fd (auto-falls back to find if fd is missing).', { pattern: { type: 'string' }, path: { type: 'string' }, type: { type: 'string', enum: ['f', 'd'] }, max_depth: { type: 'integer' }, max_results: { type: 'integer' } }, [], true),
+  T('obsidian_audit', 'Audit an Obsidian note for broken ![[embeds]], broken markdown tables, forbidden words, and unescaped dimension symbols (×/*).', { path: { type: 'string' }, forbidden_words: { type: 'array' } }, ['path'], true),
+  T('clipboard_read', 'Read macOS clipboard text via pbpaste. ONLY use when explicitly requested by the user.', {}, [], true),
+  T('clipboard_write', 'Write text to macOS clipboard via pbcopy.', { text: { type: 'string' } }, ['text']),
+  T('notify', 'Send a macOS desktop notification via osascript.', { title: { type: 'string' }, message: { type: 'string' }, subtitle: { type: 'string' } }, ['message']),
+  T('process_list', 'List running processes (optionally filtered by pattern).', { pattern: { type: 'string' }, limit: { type: 'integer' } }, [], true),
+  T('port_check', 'Check listening TCP ports (optionally filtered by port number).', { port: { type: 'integer' } }, [], true),
+  T('screenshot', 'Capture macOS screen or front window, optionally resize with sips, and return path + base64.', { path: { type: 'string' }, max_dim: { type: 'integer' }, window_only: { type: 'boolean' }, return_base64: { type: 'boolean' } }, [], true),
+  T('media_probe', 'Probe audio/video metadata (duration, streams, resolution, fps) via ffprobe.', { file: { type: 'string' } }, ['file'], true),
+  T('video_frames', 'Extract frames from a video via ffmpeg at given fps.', { file: { type: 'string' }, out_dir: { type: 'string' }, fps: { type: 'number' }, max_frames: { type: 'integer' } }, ['file']),
+  T('ocr_image', 'Extract text from an image via mac-ocr (or tesseract fallback).', { file: { type: 'string' }, lang: { type: 'string' } }, ['file'], true),
+  T('doc_read', 'Extract plain text from .docx/.doc/.rtf/.pdf/.html via textutil/pdftotext/pandoc.', { file: { type: 'string' }, max_chars: { type: 'integer' } }, ['file'], true),
+  T('notes_read', 'Read Apple Notes (list recent or read by title/query).', { query: { type: 'string' }, limit: { type: 'integer' } }, [], true),
+  T('notes_append', 'Append text to an Apple Note (or create if missing).', { title: { type: 'string' }, body: { type: 'string' } }, ['title', 'body']),
+  T('cli_registry', 'List installed/allowlisted local CLI tools and their availability.', {}, [], true),
+  T('cli_run', 'Run an allowlisted read-only/safe local CLI tool.', { cli: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' } }, ['cli']),
   T('proc_manage', 'Manage long-lived background processes.', { action: { type: 'string' }, command: { type: 'string' }, cwd: { type: 'string' }, label: { type: 'string' }, proc_id: { type: 'string' }, input: { type: 'string' }, cursor: { type: 'integer' }, max_chars: { type: 'integer' } }, ['action']),
 ];
 export const NATIVE_NAMES = new Set(NATIVE_TOOLS.map((t) => t.name));
@@ -544,9 +563,251 @@ export async function nativeCall(name, args = {}) {
     }
     case 'obsidian_search': {
       const vault = join(HOME, 'Obsidian');
-      const r = await run(resolveBin('rg'), ['-n', '-i', '--max-count', '3', '-g', '*.md', '--', String(args.query || ''), vault], HOME, 25);
-      const lines = r.stdout.split('\n').filter(Boolean).slice(0, args.max_results || 30).map((l) => l.replace(vault + '/', ''));
+      const r = await run(resolveBin('rg'), ['-n', '-i', '--max-count', '5', '-g', '*.md', '--', String(args.query || ''), vault], HOME, 25);
+      const lines = r.stdout.split('\n').filter(Boolean).slice(0, args.max_results || 50).map((l) => l.replace(vault + '/', ''));
       return { ok: true, matches: lines, count: lines.length };
+    }
+    case 'web_read': {
+      const url = String(args.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) return { ok: false, reason: 'invalid_url', error: 'url must start with http:// or https://' };
+      const isWechat = /mp\.weixin\.qq\.com/i.test(url);
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 20, 3), 60);
+      const curlArgs = ['-fsSL', '--max-time', String(timeoutSec), '-A', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'];
+      if (isWechat) curlArgs.push('--noproxy', '*');
+      curlArgs.push(url);
+      const r = await run('/usr/bin/curl', curlArgs, HOME, timeoutSec + 5);
+      if (!r.ok) {
+        const reason = r.stderr.includes('28') || r.stderr.includes('timed out') ? 'timeout'
+          : r.stderr.includes('403') ? 'forbidden_403'
+          : r.stderr.includes('404') ? 'not_found_404'
+          : 'fetch_failed';
+        return { ok: false, reason, url, is_wechat: isWechat, error: r.stderr.slice(0, 1000) };
+      }
+      const html = r.stdout;
+      let title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').replace(/\s+/g, ' ').trim();
+      let bodyHtml = html;
+      if (isWechat) {
+        const wt = html.match(/id="activity-name"[^>]*>([\s\S]*?)<\/h1>/i)?.[1];
+        if (wt) title = wt.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+        const wc = html.match(/id="js_content"[^>]*>([\s\S]*?)<\/div>\s*<script/i)?.[1] || html.match(/id="js_content"[^>]*>([\s\S]*?)<\/div>/i)?.[1];
+        if (wc) bodyHtml = wc;
+      }
+      const md = bodyHtml
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t) => `\n${'#'.repeat(Number(n))} ${t.replace(/<[^>]+>/g, '').trim()}\n`)
+        .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, t) => `\n- ${t.replace(/<[^>]+>/g, '').trim()}`)
+        .replace(/<(?:p|div|br|tr)[^>]*>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+      const maxChars = Math.min(Math.max(Number(args.max_chars) || 12000, 500), 40000);
+      return { ok: true, url, is_wechat: isWechat, title, chars: md.length, truncated: md.length > maxChars, markdown: md.slice(0, maxChars) };
+    }
+    case 'search_content': {
+      const base = jail(args.path || '.');
+      const maxR = Math.min(Math.max(Number(args.max_results) || 50, 1), 200);
+      const rgBin = resolveBin('rg');
+      const useRg = existsSync(rgBin);
+      const cmdArgs = useRg
+        ? ['--json', ...(args.case_sensitive ? [] : ['-i']), ...(args.glob ? ['-g', String(args.glob)] : []), '--', String(args.pattern || ''), base]
+        : ['-rn', ...(args.case_sensitive ? [] : ['-i']), '--', String(args.pattern || ''), base];
+      const r = await run(useRg ? rgBin : '/usr/bin/grep', cmdArgs, HOME, 25);
+      const matches = [];
+      for (const line of r.stdout.split('\n')) {
+        if (!line) continue;
+        if (useRg) {
+          try {
+            const obj = JSON.parse(line);
+            if (obj.type === 'match') {
+              const p = obj.data.path.text.replace(HOME + '/', '');
+              if (!SECRET_RE.test(p)) matches.push({ path: p, line: obj.data.line_number, text: obj.data.lines.text.trimEnd().slice(0, 300) });
+            }
+          } catch {}
+        } else {
+          const idx1 = line.indexOf(':'), idx2 = line.indexOf(':', idx1 + 1);
+          if (idx1 > 0 && idx2 > idx1) {
+            const p = line.slice(0, idx1).replace(HOME + '/', '');
+            if (!SECRET_RE.test(p)) matches.push({ path: p, line: Number(line.slice(idx1 + 1, idx2)), text: line.slice(idx2 + 1).slice(0, 300) });
+          }
+        }
+        if (matches.length >= maxR) break;
+      }
+      return { ok: true, backend: useRg ? 'rg' : 'grep', count: matches.length, matches };
+    }
+    case 'search_files': {
+      const base = jail(args.path || '.');
+      const maxR = Math.min(Math.max(Number(args.max_results) || 100, 1), 500);
+      const fdBin = resolveBin('fd');
+      const useFd = existsSync(fdBin);
+      const cmdArgs = useFd
+        ? ['--color', 'never', ...(args.type ? ['--type', args.type] : []), ...(args.max_depth ? ['--max-depth', String(args.max_depth)] : []), String(args.pattern || '.'), base]
+        : [base, ...(args.max_depth ? ['-maxdepth', String(args.max_depth)] : []), ...(args.type ? ['-type', args.type] : []), ...(args.pattern ? ['-name', `*${args.pattern}*`] : [])];
+      const r = await run(useFd ? fdBin : '/usr/bin/find', cmdArgs, HOME, 25);
+      const files = r.stdout.split('\n').filter(Boolean).slice(0, maxR).map((p) => p.replace(HOME + '/', '')).filter((p) => !SECRET_RE.test(p));
+      return { ok: true, backend: useFd ? 'fd' : 'find', count: files.length, files };
+    }
+    case 'obsidian_audit': {
+      let vault, abs;
+      try { ({ vault, abs } = resolveObsidianPath(args.path)); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+      if (!existsSync(abs)) return { ok: false, error: `note not found: ${args.path}` };
+      const text = readFileSync(abs, 'utf8');
+      const lines = text.split('\n');
+      const issues = [];
+      const embeds = [...text.matchAll(/!\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)].map((m) => m[1].trim());
+      for (const emb of embeds) {
+        const found = existsSync(join(dirname(abs), emb)) || existsSync(join(vault, emb));
+        if (!found) issues.push({ type: 'missing_embed', target: emb });
+      }
+      lines.forEach((l, i) => {
+        if (/^\|.*\|$/.test(l.trim()) && l.includes('|') && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1].trim())) {
+          const c1 = l.trim().split('|').length;
+          const c2 = lines[i + 1].trim().split('|').length;
+          if (c1 !== c2) issues.push({ type: 'broken_table', line: i + 1, cols_header: c1, cols_sep: c2 });
+        }
+        if (/\d+\s*[×*]\s*\d+/.test(l) && !/```/.test(l)) {
+          issues.push({ type: 'unescaped_dimension', line: i + 1, sample: l.trim().slice(0, 80) });
+        }
+      });
+      for (const w of (Array.isArray(args.forbidden_words) ? args.forbidden_words : [])) {
+        if (w && text.includes(String(w))) issues.push({ type: 'forbidden_word', word: String(w) });
+      }
+      return { ok: issues.length === 0, path: relative(vault, abs), issue_count: issues.length, issues };
+    }
+    case 'clipboard_read': {
+      const r = await run('/usr/bin/pbpaste', [], HOME, 5);
+      return { ok: r.ok, text: r.stdout.slice(0, 12000), bytes: Buffer.byteLength(r.stdout) };
+    }
+    case 'clipboard_write': {
+      const r = await new Promise((res) => {
+        const c = spawn('/usr/bin/pbcopy', [], { env: EXEC_ENV });
+        c.on('close', (code) => res({ ok: code === 0 }));
+        c.stdin.end(String(args.text ?? ''));
+      });
+      return { ok: r.ok, bytes: Buffer.byteLength(String(args.text ?? '')) };
+    }
+    case 'notify': {
+      const title = String(args.title || 'OmniBridge').replace(/"/g, '\\"');
+      const msg = String(args.message || '').replace(/"/g, '\\"');
+      const sub = args.subtitle ? ` subtitle "${String(args.subtitle).replace(/"/g, '\\"')}"` : '';
+      const r = await run('/usr/bin/osascript', ['-e', `display notification "${msg}" with title "${title}"${sub}`], HOME, 5);
+      return { ok: r.ok, title: args.title || 'OmniBridge', stderr: r.stderr };
+    }
+    case 'process_list': {
+      const pat = String(args.pattern || '').toLowerCase();
+      const lim = Math.min(Math.max(Number(args.limit) || 40, 1), 200);
+      const r = await run('/bin/ps', ['-axo', 'pid,ppid,%cpu,%mem,command'], HOME, 10);
+      const lines = r.stdout.split('\n').slice(1).filter((l) => l.trim() && (!pat || l.toLowerCase().includes(pat))).slice(0, lim);
+      return { ok: r.ok, count: lines.length, processes: lines };
+    }
+    case 'port_check': {
+      const port = args.port ? Number(args.port) : null;
+      const lsofArgs = port ? ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'] : ['-nP', '-iTCP', '-sTCP:LISTEN'];
+      const r = await run('/usr/sbin/lsof', lsofArgs, HOME, 10);
+      const lines = r.stdout.split('\n').filter(Boolean);
+      return { ok: true, listening: lines.length > 1, count: Math.max(0, lines.length - 1), lines: lines.slice(0, 60) };
+    }
+    case 'screenshot': {
+      const abs = jail(args.path || '.omnibridge/screenshot.png');
+      mkdirSync(dirname(abs), { recursive: true });
+      const scArgs = ['-x', ...(args.window_only ? ['-l', '0'] : []), abs];
+      const r = await run('/usr/sbin/screencapture', scArgs, HOME, 15);
+      if (!r.ok || !existsSync(abs)) return { ok: false, error: r.stderr || 'screencapture failed' };
+      const maxDim = Number(args.max_dim) || 1280;
+      if (maxDim > 0) await run('/usr/bin/sips', ['-Z', String(maxDim), abs], HOME, 10);
+      const buf = readFileSync(abs);
+      const out = { ok: true, path: rel(abs), bytes: buf.length };
+      if (args.return_base64 !== false && buf.length <= 4 * 1024 * 1024) out.base64 = buf.toString('base64');
+      return out;
+    }
+    case 'media_probe': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const r = await run(resolveBin('ffprobe'), ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', abs], dirname(abs), 20);
+      if (!r.ok) return { ok: false, error: r.stderr || 'ffprobe failed' };
+      try { return { ok: true, file: rel(abs), ...JSON.parse(r.stdout) }; } catch { return { ok: false, error: 'invalid ffprobe json' }; }
+    }
+    case 'video_frames': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const outDir = jail(args.out_dir || '.omnibridge/frames');
+      mkdirSync(outDir, { recursive: true });
+      const fps = Number(args.fps) || 1;
+      const maxF = Math.min(Math.max(Number(args.max_frames) || 10, 1), 60);
+      const pat = join(outDir, 'frame_%04d.jpg');
+      const r = await run(resolveBin('ffmpeg'), ['-y', '-i', abs, '-vf', `fps=${fps}`, '-frames:v', String(maxF), pat], dirname(abs), 60);
+      const frames = readdirSync(outDir).filter((f) => f.endsWith('.jpg')).sort().map((f) => rel(join(outDir, f)));
+      return { ok: r.ok, file: rel(abs), out_dir: rel(outDir), count: frames.length, frames, stderr: r.ok ? undefined : r.stderr.slice(0, 1000) };
+    }
+    case 'ocr_image': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const macOcr = resolveBin('mac-ocr');
+      if (existsSync(macOcr)) {
+        const r = await run(macOcr, [abs], HOME, 30);
+        return { ok: r.ok, backend: 'mac-ocr', file: rel(abs), text: r.stdout.slice(0, 12000), stderr: r.stderr };
+      }
+      const tess = resolveBin('tesseract');
+      if (existsSync(tess)) {
+        const r = await run(tess, [abs, 'stdout', '-l', String(args.lang || 'chi_sim+eng')], HOME, 30);
+        return { ok: r.ok, backend: 'tesseract', file: rel(abs), text: r.stdout.slice(0, 12000), stderr: r.stderr };
+      }
+      return { ok: false, reason: 'missing_ocr_backend', error: 'neither mac-ocr nor tesseract found' };
+    }
+    case 'doc_read': {
+      const abs = jail(args.file);
+      if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
+      const ext = extname(abs).toLowerCase();
+      const maxC = Math.min(Math.max(Number(args.max_chars) || 16000, 500), 50000);
+      let r; let backend = 'textutil';
+      if (ext === '.pdf') {
+        backend = 'pdftotext';
+        r = await run(resolveBin('pdftotext'), [abs, '-'], HOME, 30);
+      } else if (['.doc', '.docx', '.rtf', '.rtfd', '.html', '.htm'].includes(ext)) {
+        r = await run('/usr/bin/textutil', ['-convert', 'txt', '-stdout', abs], HOME, 30);
+      } else {
+        backend = 'pandoc';
+        r = await run(resolveBin('pandoc'), [abs, '-t', 'plain'], HOME, 30);
+      }
+      return { ok: r.ok, backend, file: rel(abs), chars: r.stdout.length, truncated: r.stdout.length > maxC, text: r.stdout.slice(0, maxC), stderr: r.ok ? undefined : r.stderr.slice(0, 1000) };
+    }
+    case 'notes_read': {
+      const q = String(args.query || '').replace(/"/g, '\\"');
+      const lim = Math.min(Math.max(Number(args.limit) || 10, 1), 30);
+      const script = q
+        ? `tell application "Notes" to get {name, plaintext} of (notes whose name contains "${q}" or plaintext contains "${q}")`
+        : `tell application "Notes" to get name of notes 1 thru (min of ${lim} and (count of notes))`;
+      const r = await run('/usr/bin/osascript', ['-e', script], HOME, 15);
+      return { ok: r.ok, stdout: r.stdout.slice(0, 12000), stderr: r.stderr };
+    }
+    case 'notes_append': {
+      const title = String(args.title || '').replace(/"/g, '\\"');
+      const body = String(args.body || '').replace(/"/g, '\\"');
+      const script = `tell application "Notes"
+        set matched to (notes whose name is "${title}")
+        if (count of matched) > 0 then
+          set n to item 1 of matched
+          set body of n to (body of n) & "<br>" & "${body}"
+        else
+          make new note at folder "Notes" with properties {body:"<h1>${title}</h1><p>${body}</p>"}
+        end if
+      end tell`;
+      const r = await run('/usr/bin/osascript', ['-e', script], HOME, 15);
+      return { ok: r.ok, title: args.title, stderr: r.stderr };
+    }
+    case 'cli_registry': {
+      const clis = ['rg', 'fd', 'gh', 'lark-cli', 'officecli', 'pandoc', 'soffice', 'liteparse', 'pdftotext', 'pdfinfo', 'ffmpeg', 'ffprobe', 'tesseract', 'mac-ocr', 'cliclick', 'sips'];
+      const items = clis.map((c) => { const p = resolveBin(c); return { name: c, available: existsSync(p), path: existsSync(p) ? p : null }; });
+      return { ok: true, count: items.length, clis: items };
+    }
+    case 'cli_run': {
+      const allowed = ['rg', 'fd', 'jq', 'sips', 'pdfinfo', 'pdftotext', 'ffprobe', 'tesseract'];
+      const cli = String(args.cli || '');
+      if (!allowed.includes(cli)) return { ok: false, error: `cli not allowlisted: ${cli}`, allowed };
+      const cwd = jail(args.cwd || '.');
+      const r = await run(resolveBin(cli), (args.args || []).map(String), cwd, 30);
+      return { ok: r.ok, cli, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
     }
     case 'obsidian_read': {
       let vault, abs;
@@ -713,42 +974,58 @@ export async function nativeCall(name, args = {}) {
       return { ok: r.ok, exit_code: r.exit_code, action, file: rel(absFile), output: absOut ? rel(absOut) : null, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
     }
     case 'browser_verify': {
-      const url = String(args.url || '').trim();
-      if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url must start with http:// or https://' };
+      const serveDir = args.serve_dir ? jail(args.serve_dir) : null;
+      let url = String(args.url || '').trim();
+      if (!serveDir && !/^https?:\/\//i.test(url)) return { ok: false, error: 'url must start with http:// or https:// (or pass serve_dir)' };
       const outAbs = jail(args.out || '.omnibridge/browser_verify.png');
       mkdirSync(dirname(outAbs), { recursive: true });
       const pyBin = existsSync(join(HOME, '.browser-use-env', 'bin', 'python3'))
         ? join(HOME, '.browser-use-env', 'bin', 'python3')
         : resolveBin('python3');
       const cfg = {
-        url,
+        url: url || '/',
+        serve_dir: serveDir,
         out: outAbs,
         actions: Array.isArray(args.actions) ? args.actions : [],
         viewport: args.viewport || { width: 1440, height: 900 },
+        accessibility: !!args.accessibility,
         wait_until: args.wait_until || 'networkidle',
         timeout_ms: Math.min(Math.max(Number(args.timeout_ms) || 45000, 1000), 120000),
       };
       const pyScript = `
-import json, os
+import json, os, threading, functools, http.server
 from playwright.sync_api import sync_playwright
 cfg = json.loads(os.environ['OMNIBRIDGE_BROWSER_CFG'])
+srv = None
+target_url = cfg['url']
+if cfg.get('serve_dir'):
+  handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=cfg['serve_dir'])
+  srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+  port = srv.server_address[1]
+  threading.Thread(target=srv.serve_forever, daemon=True).start()
+  path = target_url if target_url.startswith('/') else '/' + target_url
+  target_url = f"http://127.0.0.1:{port}{path}"
 msgs, errs = [], []
-with sync_playwright() as p:
-  b = p.chromium.launch(channel='chrome')
-  pg = b.new_page(viewport=cfg['viewport'])
-  pg.on('console', lambda m: msgs.append(f"{m.type}:{m.text}"))
-  pg.on('pageerror', lambda e: errs.append(str(e)))
-  r = pg.goto(cfg['url'], wait_until=cfg['wait_until'], timeout=cfg['timeout_ms'])
-  for a in cfg['actions']:
-    t = a.get('type')
-    if t == 'click': pg.click(a['selector'], timeout=15000)
-    elif t == 'fill': pg.fill(a['selector'], str(a.get('text', '')), timeout=15000)
-    elif t == 'press': pg.press(a['selector'], str(a.get('key', 'Enter')), timeout=15000)
-    elif t == 'wait': pg.wait_for_timeout(int(a.get('ms', 500)))
-    elif t == 'eval': pg.evaluate(str(a.get('script', '')))
-  pg.screenshot(path=cfg['out'])
-  print(json.dumps({'ok': True, 'status': r.status if r else None, 'title': pg.title(), 'url': pg.url, 'shot': cfg['out'], 'console': msgs[:100], 'page_errors': errs[:50]}, ensure_ascii=False))
-  b.close()
+try:
+  with sync_playwright() as p:
+    b = p.chromium.launch(channel='chrome')
+    pg = b.new_page(viewport=cfg['viewport'])
+    pg.on('console', lambda m: msgs.append(f"{m.type}:{m.text}"))
+    pg.on('pageerror', lambda e: errs.append(str(e)))
+    r = pg.goto(target_url, wait_until=cfg['wait_until'], timeout=cfg['timeout_ms'])
+    for a in cfg['actions']:
+      t = a.get('type')
+      if t == 'click': pg.click(a['selector'], timeout=15000)
+      elif t == 'fill': pg.fill(a['selector'], str(a.get('text', '')), timeout=15000)
+      elif t == 'press': pg.press(a['selector'], str(a.get('key', 'Enter')), timeout=15000)
+      elif t == 'wait': pg.wait_for_timeout(int(a.get('ms', 500)))
+      elif t == 'eval': pg.evaluate(str(a.get('script', '')))
+    pg.screenshot(path=cfg['out'])
+    a11y = pg.accessibility.snapshot() if cfg.get('accessibility') else None
+    print(json.dumps({'ok': True, 'status': r.status if r else None, 'title': pg.title(), 'url': pg.url, 'shot': cfg['out'], 'console': msgs[:100], 'page_errors': errs[:50], 'accessibility': a11y}, ensure_ascii=False))
+    b.close()
+finally:
+  if srv: srv.shutdown()
 `;
       const r = await new Promise((res) => {
         execFile(pyBin, ['-c', pyScript], {

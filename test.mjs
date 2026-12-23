@@ -30,12 +30,12 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.6.0');
-  assert.equal(health.tool_count, 44);
+  assert.equal(health.version, '2.7.0');
+  assert.equal(health.tool_count, 65);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
   const specData = JSON.parse(spec.result.content[0].text);
-  assert.equal(specData.tools.length, 44, `workspace_spec expected 44 tools, got ${specData.tools.length}`);
+  assert.equal(specData.tools.length, 65, `workspace_spec expected 65 tools, got ${specData.tools.length}`);
   assert.ok(specData.path_conventions?.obsidian, 'workspace_spec includes path_conventions');
 
   const listRes = await call('tools/call', { name: 'files_list', arguments: { path: '.agents/mcp/omnibridge', depth: 1 } });
@@ -72,8 +72,8 @@ try {
 
   const tools = await call('tools/list');
   const names = new Set(tools.result.tools.map((t) => t.name));
-  assert.equal(tools.result.tools.length, 44, `expected 44 tools, got ${tools.result.tools.length}`);
-  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call', 'browser_verify', 'desktop_control']) {
+  assert.equal(tools.result.tools.length, 65, `expected 65 tools, got ${tools.result.tools.length}`);
+  for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call', 'browser_verify', 'desktop_control', 'web_read', 'search_content', 'search_files', 'obsidian_audit', 'selftest', 'cli_registry']) {
     assert.ok(names.has(req), `missing tool ${req}`);
   }
 
@@ -198,7 +198,7 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list' }),
   });
   const oauthList = await oauthListRes.json();
-  assert.equal(oauthList.result.tools.length, 44, 'OAuth access_token tools/list returns 44');
+  assert.equal(oauthList.result.tools.length, 65, 'OAuth access_token tools/list returns 65');
 
   // Restart persistence check: kill srv, respawn with same oauthTokensFile, verify token still works
   srv.kill();
@@ -211,7 +211,21 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
   });
   const persistList = await persistRes.json();
-  assert.equal(persistList.result.tools.length, 44, 'OAuth access_token persists across server restart');
+  assert.equal(persistList.result.tools.length, 65, 'OAuth access_token persists across server restart');
+
+  // v2.7.0 P0-P2 + selftest checks
+  const sc = await call('tools/call', { name: 'search_content', arguments: { path: '.agents/mcp/omnibridge', pattern: 'VERSION', max_results: 5 } });
+  assert.ok(JSON.parse(sc.result.content[0].text).count > 0, 'search_content works');
+  const sf = await call('tools/call', { name: 'search_files', arguments: { path: '.agents/mcp/omnibridge', pattern: 'omnibridge', max_depth: 1 } });
+  assert.ok(JSON.parse(sf.result.content[0].text).count > 0, 'search_files works');
+  const gl = await call('tools/call', { name: 'git_log', arguments: { repo: '.agents/mcp/omnibridge', limit: 2 } });
+  assert.ok(JSON.parse(gl.result.content[0].text).commits.length > 0, 'git_log works');
+  const cr = await call('tools/call', { name: 'cli_registry', arguments: {} });
+  assert.ok(JSON.parse(cr.result.content[0].text).count > 0, 'cli_registry works');
+  const st = await call('tools/call', { name: 'selftest', arguments: { concurrency: 6 } });
+  const stData = JSON.parse(st.result.content[0].text);
+  assert.equal(stData.ok, true, 'selftest ok');
+  assert.equal(stData.mismatches, 0, 'selftest 0 mismatches');
 
   // Concurrent HTTP requests isolation check (4 parallel requests with distinct IDs)
   const conc = await Promise.all([101, 102, 103, 104].map((rid) =>

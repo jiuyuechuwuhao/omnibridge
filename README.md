@@ -230,7 +230,10 @@ For hosted web clients that require **OAuth 2.0 Authorization Code + PKCE (S256)
 
 For unattended cloud access after a Mac reboot, **both** pieces must auto-start:
 1. **Tailscale App** in macOS **Login Items**.
-2. **OmniBridge HTTP LaunchAgent** at `~/Library/LaunchAgents/com.omnibridge.http.plist` with `RunAtLoad` + `KeepAlive`:
+2. **OmniBridge HTTP LaunchAgent** at `~/Library/LaunchAgents/com.omnibridge.http.plist` with `RunAtLoad` + `KeepAlive`, then load it once with:
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.omnibridge.http.plist
+   ```
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
