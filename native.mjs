@@ -683,16 +683,22 @@ export async function nativeCall(name, args = {}) {
       return { ok: issues.length === 0, path: relative(vault, abs), issue_count: issues.length, issues };
     }
     case 'clipboard_read': {
-      const r = await run('/usr/bin/pbpaste', [], HOME, 5);
-      return { ok: r.ok, text: r.stdout.slice(0, 12000), bytes: Buffer.byteLength(r.stdout) };
+      const r = await new Promise((res) => {
+        execFile('/usr/bin/pbpaste', [], { env: { ...EXEC_ENV, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' }, timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout, stderr) => res({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') }));
+      });
+      return { ok: r.ok, text: r.stdout.slice(0, 12000), bytes: Buffer.byteLength(r.stdout), stderr: r.stderr || undefined };
     }
     case 'clipboard_write': {
+      const txt = String(args.text ?? '');
       const r = await new Promise((res) => {
-        const c = spawn('/usr/bin/pbcopy', [], { env: EXEC_ENV });
-        c.on('close', (code) => res({ ok: code === 0 }));
-        c.stdin.end(String(args.text ?? ''));
+        const c = spawn('/usr/bin/pbcopy', [], { env: { ...EXEC_ENV, LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8' } });
+        let errOut = '';
+        c.stderr.on('data', (d) => { errOut += d; });
+        c.on('close', (code) => res({ ok: code === 0, stderr: errOut }));
+        c.stdin.end(txt, 'utf8');
       });
-      return { ok: r.ok, bytes: Buffer.byteLength(String(args.text ?? '')) };
+      return { ok: r.ok, bytes: Buffer.byteLength(txt), stderr: r.stderr || undefined };
     }
     case 'notify': {
       const title = String(args.title || 'OmniBridge').replace(/"/g, '\\"');
@@ -864,16 +870,20 @@ export async function nativeCall(name, args = {}) {
     case 'image_convert': {
       const abs = jail(args.file);
       if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
-      const fmt = String(args.format || 'jpeg').toLowerCase();
-      const outAbs = jail(args.out || `${abs.replace(/\.[^.]+$/, '')}.${fmt === 'jpeg' ? 'jpg' : fmt}`);
+      const rawFmt = String(args.format || 'jpeg').toLowerCase();
+      const sipsFmt = { jpg: 'jpeg', tif: 'tiff' }[rawFmt] || rawFmt;
+      const extOut = sipsFmt === 'jpeg' ? 'jpg' : sipsFmt;
+      const outAbs = jail(args.out || `${abs.replace(/\.[^.]+$/, '')}.${extOut}`);
       mkdirSync(dirname(outAbs), { recursive: true });
-      const r = await run('/usr/bin/sips', ['-s', 'format', fmt, abs, '--out', outAbs], HOME, 20);
-      return r.ok ? { ok: true, out: rel(outAbs), bytes: statSync(outAbs).size } : { ok: false, error: r.stderr || r.stdout };
+      const r = await run('/usr/bin/sips', ['-s', 'format', sipsFmt, abs, '--out', outAbs], HOME, 20);
+      return r.ok ? { ok: true, format: sipsFmt, out: rel(outAbs), bytes: statSync(outAbs).size } : { ok: false, error: r.stderr || r.stdout };
     }
     case 'image_resize': {
       const abs = jail(args.file);
       if (!existsSync(abs)) return { ok: false, error: `file not found: ${args.file}` };
-      const outAbs = jail(args.out || abs);
+      const ext = extname(abs);
+      const defaultOut = `${abs.slice(0, abs.length - ext.length)}_resized${ext}`;
+      const outAbs = jail(args.out || defaultOut);
       mkdirSync(dirname(outAbs), { recursive: true });
       const sipsArgs = args.max_dim
         ? ['-Z', String(Number(args.max_dim)), abs, '--out', outAbs]

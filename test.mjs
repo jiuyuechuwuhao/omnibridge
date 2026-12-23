@@ -239,6 +239,22 @@ try {
   const plData = JSON.parse(pl.result.content[0].text);
   assert.ok(plData.count > 0 && plData.processes.every((p) => p.toLowerCase().includes('omnibridge')), 'process_list filter works');
 
+  // clipboard_write -> clipboard_read
+  const cw = await call('tools/call', { name: 'clipboard_write', arguments: { text: 'omnibridge_clip_test_123' } });
+  assert.equal(cw.result.isError, false, 'clipboard_write ok');
+  const cr2 = await call('tools/call', { name: 'clipboard_read', arguments: {} });
+  assert.equal(JSON.parse(cr2.result.content[0].text).text, 'omnibridge_clip_test_123', 'clipboard_read matches clipboard_write');
+
+  // image_convert (jpg -> jpeg) & image_resize (non-destructive default output)
+  const pngBuf = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAADklEQVQI12NgQAX/GRgAAXgBAQ2P5L0AAAAASUVORK5CYII=', 'base64');
+  writeFileSync(join(tmpDir, 'tiny.png'), pngBuf);
+  const ic = await call('tools/call', { name: 'image_convert', arguments: { file: '.omnibridge/_test_tmp/tiny.png', format: 'jpg' } });
+  assert.equal(ic.result.isError, false, 'image_convert jpg ok');
+  assert.ok(existsSync(join(tmpDir, 'tiny.jpg')), 'tiny.jpg created');
+  const ir = await call('tools/call', { name: 'image_resize', arguments: { file: '.omnibridge/_test_tmp/tiny.png', max_dim: 2 } });
+  assert.equal(ir.result.isError, false, 'image_resize ok');
+  assert.ok(existsSync(join(tmpDir, 'tiny_resized.png')), 'tiny_resized.png created without overwriting tiny.png');
+
   // Concurrent HTTP requests isolation check (4 parallel requests with distinct IDs)
   const conc = await Promise.all([101, 102, 103, 104].map((rid) =>
     fetch('http://127.0.0.1:8793/mcp', {
