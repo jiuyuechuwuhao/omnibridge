@@ -320,7 +320,6 @@ export const NATIVE_TOOLS = [
   T('cli_registry', 'List installed/allowlisted local CLI tools and their availability.', {}, [], true),
   T('cli_run', 'Run an allowlisted read-only/safe local CLI tool.', { cli: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' } }, ['cli']),
   T('shortcuts_list', 'List macOS Shortcuts via shortcuts list.', {}, [], true),
-  T('shortcuts_run', 'Run a macOS Shortcut by name with optional input and timeout.', { name: { type: 'string' }, input: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['name']),
   T('window_manage', 'Manage macOS app windows via osascript: list, focus, move, resize, tile (left/right/full).', { action: { type: 'string', enum: ['list', 'focus', 'move', 'resize', 'tile'] }, app: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, side: { type: 'string', enum: ['left', 'right', 'full'] } }, ['action']),
   T('image_convert', 'Convert image format (jpeg/png/webp/heic/tiff/bmp) via macOS sips.', { file: { type: 'string' }, format: { type: 'string' }, out: { type: 'string' } }, ['file', 'format']),
   T('image_resize', 'Resize or crop image via macOS sips.', { file: { type: 'string' }, max_dim: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, out: { type: 'string' } }, ['file']),
@@ -826,15 +825,6 @@ export async function nativeCall(name, args = {}) {
       const r = await run('/usr/bin/shortcuts', ['list'], HOME, 15);
       const shortcuts = r.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
       return { ok: r.ok, count: shortcuts.length, shortcuts, stderr: r.stderr || undefined };
-    }
-    case 'shortcuts_run': {
-      const name = String(args.name || '').trim();
-      if (!name) return { ok: false, error: 'name is required' };
-      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 30, 1), 120);
-      const scArgs = ['run', name];
-      if (args.input != null) scArgs.push('--input-path', String(args.input));
-      const r = await run('/usr/bin/shortcuts', scArgs, HOME, timeoutSec);
-      return { ok: r.ok, name, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
     }
     case 'window_manage': {
       const act = String(args.action || '');
