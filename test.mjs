@@ -235,6 +235,9 @@ try {
   assert.equal(ss.result.isError, false, 'system_status ok');
   const nd = await call('tools/call', { name: 'net_diag', arguments: { host: '127.0.0.1', port: 8793 } });
   assert.equal(JSON.parse(nd.result.content[0].text).probe.reachable, true, 'net_diag probe ok');
+  const pl = await call('tools/call', { name: 'process_list', arguments: { filter: 'omnibridge' } });
+  const plData = JSON.parse(pl.result.content[0].text);
+  assert.ok(plData.count > 0 && plData.processes.every((p) => p.toLowerCase().includes('omnibridge')), 'process_list filter works');
 
   // Concurrent HTTP requests isolation check (4 parallel requests with distinct IDs)
   const conc = await Promise.all([101, 102, 103, 104].map((rid) =>

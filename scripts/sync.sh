@@ -22,6 +22,7 @@ else
 fi
 
 echo "[3/4] Pushing to origin/main (HTTP/1.1)..."
+export GIT_TERMINAL_PROMPT=0
 strip_gh() { node -e "const s=process.argv[1]||''; console.log(s.split(',').map(x=>x.trim()).filter(x=>x&&x!=='github.com').join(','));" "$1"; }
 export NO_PROXY="$(strip_gh "${NO_PROXY:-}")"
 export no_proxy="$(strip_gh "${no_proxy:-}")"

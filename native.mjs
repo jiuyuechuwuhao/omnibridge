@@ -308,7 +308,7 @@ export const NATIVE_TOOLS = [
   T('clipboard_read', 'Read macOS clipboard text via pbpaste. ONLY use when explicitly requested by the user.', {}, [], true),
   T('clipboard_write', 'Write text to macOS clipboard via pbcopy.', { text: { type: 'string' } }, ['text']),
   T('notify', 'Send a macOS desktop notification via osascript.', { title: { type: 'string' }, message: { type: 'string' }, subtitle: { type: 'string' } }, ['message']),
-  T('process_list', 'List running processes (optionally filtered by pattern).', { pattern: { type: 'string' }, limit: { type: 'integer' } }, [], true),
+  T('process_list', 'List running processes (optionally filtered by filter or pattern).', { filter: { type: 'string' }, pattern: { type: 'string' }, limit: { type: 'integer' } }, [], true),
   T('port_check', 'Check listening TCP ports (optionally filtered by port number).', { port: { type: 'integer' } }, [], true),
   T('screenshot', 'Capture macOS screen or front window, optionally resize with sips, and return path + base64.', { path: { type: 'string' }, max_dim: { type: 'integer' }, window_only: { type: 'boolean' }, return_base64: { type: 'boolean' } }, [], true),
   T('media_probe', 'Probe audio/video metadata (duration, streams, resolution, fps) via ffprobe.', { file: { type: 'string' } }, ['file'], true),
@@ -702,7 +702,7 @@ export async function nativeCall(name, args = {}) {
       return { ok: r.ok, title: args.title || 'OmniBridge', stderr: r.stderr };
     }
     case 'process_list': {
-      const pat = String(args.pattern || '').toLowerCase();
+      const pat = String(args.filter ?? args.pattern ?? '').toLowerCase();
       const lim = Math.min(Math.max(Number(args.limit) || 40, 1), 200);
       const r = await run('/bin/ps', ['-axo', 'pid,ppid,%cpu,%mem,command'], HOME, 10);
       const lines = r.stdout.split('\n').slice(1).filter((l) => l.trim() && (!pat || l.toLowerCase().includes(pat))).slice(0, lim);
