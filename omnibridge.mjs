@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.8.0';
+const VERSION = '2.8.1';
 const STARTED_AT = Date.now();
 let activeRequests = 0;
 let draining = false;

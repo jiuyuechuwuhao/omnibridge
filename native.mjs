@@ -319,6 +319,7 @@ export const NATIVE_TOOLS = [
   T('notes_append', 'Append text to an Apple Note (or create if missing).', { title: { type: 'string' }, body: { type: 'string' } }, ['title', 'body']),
   T('cli_registry', 'List installed/allowlisted local CLI tools and their availability.', {}, [], true),
   T('cli_run', 'Run an allowlisted read-only/safe local CLI tool.', { cli: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' } }, ['cli']),
+  T('fframes_render', 'Render fframes + Bob courseware animation via ~/Tools/fframes-test/res-render.sh.', { form: { type: 'string', enum: ['orbit', 'walk', 'dollyzoom', 'axis', 'lighting', 'transition'] }, res_mode: { type: 'string', enum: ['draft', 'formal'] }, output: { type: 'string' }, timeout_sec: { type: 'integer' } }, ['form']),
   T('shortcuts_list', 'List macOS Shortcuts via shortcuts list.', {}, [], true),
   T('window_manage', 'Manage macOS app windows via osascript: list, focus, move, resize, tile (left/right/full).', { action: { type: 'string', enum: ['list', 'focus', 'move', 'resize', 'tile'] }, app: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, width: { type: 'integer' }, height: { type: 'integer' }, side: { type: 'string', enum: ['left', 'right', 'full'] } }, ['action']),
   T('image_convert', 'Convert image format (jpeg/png/webp/heic/tiff/bmp) via macOS sips.', { file: { type: 'string' }, format: { type: 'string' }, out: { type: 'string' } }, ['file', 'format']),
@@ -1034,6 +1035,42 @@ else { target.value = val; JSON.stringify({ ok: true, value_set: val }); }`;
       const cwd = jail(args.cwd || '.');
       const r = await run(resolveBin(cli), (args.args || []).map(String), cwd, 30);
       return { ok: r.ok, cli, exit_code: r.exit_code, stdout: r.stdout.slice(0, 12000), stderr: r.stderr.slice(0, 2000) };
+    }
+    case 'fframes_render': {
+      const allowedForms = ['orbit', 'walk', 'dollyzoom', 'axis', 'lighting', 'transition'];
+      const form = String(args.form || '');
+      if (!allowedForms.includes(form)) return { ok: false, error: `invalid form: ${form}`, allowed: allowedForms };
+      const resMode = args.res_mode === 'formal' ? 'formal' : 'draft';
+      const script = join(HOME, 'Tools', 'fframes-test', 'res-render.sh');
+      if (!existsSync(script)) return { ok: false, error: 'res-render.sh not found under ~/Tools/fframes-test/' };
+      const outAbs = jail(args.output || `Downloads/fframes-${form}-${resMode}.mp4`);
+      mkdirSync(dirname(outAbs), { recursive: true });
+      const timeoutSec = Math.min(Math.max(Number(args.timeout_sec) || 240, 30), 600);
+      const t0 = Date.now();
+      const r = await new Promise((res) => {
+        execFile('/bin/bash', [script, form, outAbs], {
+          cwd: dirname(script),
+          env: { ...EXEC_ENV, RES_MODE: resMode },
+          timeout: timeoutSec * 1000,
+          maxBuffer: 8 * 1024 * 1024,
+        }, (err, stdout, stderr) => res({
+          ok: !err,
+          exit_code: typeof err?.code === 'number' ? err.code : (err ? 1 : 0),
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+        }));
+      });
+      const bytes = existsSync(outAbs) ? statSync(outAbs).size : 0;
+      return {
+        ok: r.ok && bytes > 0,
+        form,
+        res_mode: resMode,
+        output: rel(outAbs),
+        bytes,
+        elapsed_sec: Math.round((Date.now() - t0) / 10) / 100,
+        stdout: r.stdout.slice(0, 4000),
+        stderr: r.ok ? undefined : r.stderr.slice(0, 2000),
+      };
     }
     case 'shortcuts_list': {
       const r = await run('/usr/bin/shortcuts', ['list'], HOME, 15);

@@ -30,12 +30,12 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.8.0');
-  assert.equal(health.tool_count, 75);
+  assert.equal(health.version, '2.8.1');
+  assert.equal(health.tool_count, 76);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
   const specData = JSON.parse(spec.result.content[0].text);
-  assert.equal(specData.tools.length, 75, `workspace_spec expected 75 tools, got ${specData.tools.length}`);
+  assert.equal(specData.tools.length, 76, `workspace_spec expected 76 tools, got ${specData.tools.length}`);
   assert.ok(specData.path_conventions?.obsidian, 'workspace_spec includes path_conventions');
 
   const listRes = await call('tools/call', { name: 'files_list', arguments: { path: '.agents/mcp/omnibridge', depth: 1 } });
@@ -72,7 +72,7 @@ try {
 
   const tools = await call('tools/list');
   const names = new Set(tools.result.tools.map((t) => t.name));
-  assert.equal(tools.result.tools.length, 75, `expected 75 tools, got ${tools.result.tools.length}`);
+  assert.equal(tools.result.tools.length, 76, `expected 76 tools, got ${tools.result.tools.length}`);
   for (const req of ['feishu_cli', 'gh_cli', 'office_cli', 'doc_convert', 'pdf_tool', 'obsidian_write', 'obsidian_patch', 'batch_call', 'browser_verify', 'desktop_control', 'web_read', 'search_content', 'search_files', 'obsidian_audit', 'selftest', 'cli_registry', 'shortcuts_list', 'window_manage', 'image_convert', 'system_status', 'net_diag']) {
     assert.ok(names.has(req), `missing tool ${req}`);
   }
@@ -221,7 +221,7 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list' }),
   });
   const oauthList = await oauthListRes.json();
-  assert.equal(oauthList.result.tools.length, 75, 'OAuth access_token tools/list returns 75');
+  assert.equal(oauthList.result.tools.length, 76, 'OAuth access_token tools/list returns 76');
 
   // Restart persistence check: kill srv, respawn with same oauthTokensFile, verify token still works
   srv.kill();
@@ -234,7 +234,7 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
   });
   const persistList = await persistRes.json();
-  assert.equal(persistList.result.tools.length, 75, 'OAuth access_token persists across server restart');
+  assert.equal(persistList.result.tools.length, 76, 'OAuth access_token persists across server restart');
 
   // v2.7.0 P0-P2 + selftest checks
   const sc = await call('tools/call', { name: 'search_content', arguments: { path: '.agents/mcp/omnibridge', pattern: 'VERSION', max_results: 5 } });
