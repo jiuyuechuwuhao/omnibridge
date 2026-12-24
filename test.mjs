@@ -30,7 +30,7 @@ try {
   const healthRes = await fetch('http://127.0.0.1:8793/health');
   const health = await healthRes.json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, '2.7.1');
+  assert.equal(health.version, '2.7.2');
   assert.equal(health.tool_count, 74);
 
   const spec = await call('tools/call', { name: 'workspace_spec', arguments: {} });
@@ -94,6 +94,29 @@ try {
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const redirectUri = 'https://quick.aws.com/oauth/callback';
+
+  // ChatGPT Web OAuth redirect_uri whitelist & evil domain block
+  const chatgptRedirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const cgAuthz = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: chatgptRedirect,
+      state: 'cg1', code_challenge: challenge, code_challenge_method: 'S256', token: 'test-token',
+    }),
+    redirect: 'manual',
+  });
+  assert.equal(cgAuthz.status, 302, 'ChatGPT redirect_uri allowed');
+  const evilAuthz = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      response_type: 'code', client_id: oauthClient.client_id, redirect_uri: 'https://evil.com/cb',
+      state: 'ev1', code_challenge: challenge, code_challenge_method: 'S256', token: 'test-token',
+    }),
+    redirect: 'manual',
+  });
+  assert.equal(evilAuthz.status, 400, 'evil redirect_uri blocked');
 
   // Negative 1: authorize without valid OmniBridge token must fail (403)
   const badAuthz = await fetch('http://127.0.0.1:8793/omnibridge/oauth/authorize', {

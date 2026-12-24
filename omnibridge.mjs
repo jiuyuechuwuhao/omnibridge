@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.7.1';
+const VERSION = '2.7.2';
 const STARTED_AT = Date.now();
 let activeRequests = 0;
 let draining = false;
@@ -97,7 +97,12 @@ function safeEqual(a, b) {
 function isAllowedRedirectUri(uri) {
   try {
     const u = new URL(String(uri || ''));
-    return u.protocol === 'https:' && (u.hostname === 'quick.aws.com' || u.hostname.endsWith('.aws.com'));
+    const h = u.hostname;
+    return u.protocol === 'https:' && (
+      h === 'quick.aws.com' || h.endsWith('.aws.com')
+      || h === 'chatgpt.com' || h.endsWith('.chatgpt.com')
+      || h === 'openai.com' || h.endsWith('.openai.com')
+    );
   } catch {
     return false;
   }
