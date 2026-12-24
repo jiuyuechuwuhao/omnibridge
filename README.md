@@ -1,6 +1,6 @@
 # OmniBridge MCP
 
-[![Version](https://img.shields.io/badge/version-v2.8.1-blue)](https://github.com/jiuyuechuwuhao/omnibridge/releases/tag/v2.8.1)
+[![Version](https://img.shields.io/badge/version-v2.8.1-blue)](https://github.com/jiuyuechuwuhao/omnibridge-mcp/releases/tag/v2.8.1)
 [![Tools](https://img.shields.io/badge/tools-76-brightgreen)](#tools-76)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Node%20%3E%3D18-lightgrey)](#quick-start)
 [![License](https://img.shields.io/badge/license-MIT-green)](#license)
@@ -67,8 +67,8 @@ flowchart TB
 ## Quick Start
 
 ```sh
-git clone https://github.com/jiuyuechuwuhao/omnibridge.git
-cd omnibridge
+git clone https://github.com/jiuyuechuwuhao/omnibridge-mcp.git
+cd omnibridge-mcp
 node test.mjs
 ```
 
