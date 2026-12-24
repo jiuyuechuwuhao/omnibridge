@@ -40,22 +40,24 @@ flowchart TB
   T -->|http://127.0.0.1:8790| O["OmniBridge MCP (v2.8.1 · 76 Tools)"]
 
   subgraph D["Local Mac Capabilities"]
-    D1["Files & Search (rg / fd)"]
-    D2["Obsidian (read / write / patch / audit)"]
-    D3["Feishu & GitHub (lark-cli / gh)"]
-    D4["Office / Docs / PDF / Web"]
-    D5["Media (fframes_render / ffmpeg / sips / ocr)"]
-    D6["macOS AX & Desktop (ax_* / window_manage)"]
-    D7["State, DSH & audit_log"]
+    direction TB
+    subgraph R1[" "]
+      direction LR
+      D1["Files & Search<br/>(rg / fd)"]
+      D2["Obsidian<br/>(read/write/patch/audit)"]
+      D3["Feishu & GitHub<br/>(lark-cli / gh)"]
+      D4["Office / Docs<br/>(PDF / Web)"]
+    end
+    subgraph R2[" "]
+      direction LR
+      D5["Media<br/>(fframes_render / ffmpeg / ocr)"]
+      D6["macOS AX & Desktop<br/>(ax_* / window_manage)"]
+      D7["State, DSH<br/>& audit_log"]
+    end
   end
 
-  O --> D1
-  O --> D2
-  O --> D3
-  O --> D4
-  O --> D5
-  O --> D6
-  O --> D7
+  O --> R1
+  R1 ~~~ R2
 ```
 
 > **Path split (`/omnibridge` vs `/`)**: Mount OmniBridge MCP at `/omnibridge` (`tailscale funnel --bg --set-path=/omnibridge http://127.0.0.1:8790`) so `/` stays free for other local web apps.
