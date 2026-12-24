@@ -2,18 +2,18 @@
 
 **Give any cloud AI agent (Muse, AWS Quick, ChatGPT Web) a real pair of hands on your Mac — one zero-dependency MCP server.**
 
-> **v2.8.0 · 75 Tools · Zero Node Dependencies**  
+> **v2.8.1 · 76 Tools · Zero Node Dependencies**  
 > **Supported Seats**: `Muse (HTTP + Bearer)` · `AWS Quick (Web OAuth / Desktop stdio)` · `ChatGPT Web (Custom MCP + OAuth)`
 
 ---
 
 ## Why OmniBridge?
 
-Cloud agents are smart, but they live on remote servers and cannot touch your Mac. OmniBridge bridges that gap with a single Node.js (`>= 18`) MCP server exposing **75 self-implemented tools** behind your own Tailscale Funnel (for cloud seats) or `stdio` (for local seats).
+Cloud agents are smart, but they live on remote servers and cannot touch your Mac. OmniBridge bridges that gap with a single Node.js (`>= 18`) MCP server exposing **76 self-implemented tools** behind your own Tailscale Funnel (for cloud seats) or `stdio` (for local seats).
 
 ### Highlights
 
-- **Three Cloud & Local Seats, One Server**: Muse, AWS Quick (Web & Desktop), and **ChatGPT Web** share the exact same 75-tool surface.
+- **Three Cloud & Local Seats, One Server**: Muse, AWS Quick (Web & Desktop), and **ChatGPT Web** share the exact same 76-tool surface.
 - **Permanent OAuth 2.0 + PKCE (S256)**: Non-expiring, disk-persisted tokens (`~/.omnibridge/oauth_tokens.json`, `chmod 600`) so restarts never force re-authorization. Strict `redirect_uri` allowlist (`chatgpt.com`, `*.chatgpt.com`, `openai.com`, `*.openai.com`, `quick.aws.com`, `*.aws.com`).
 - **macOS Accessibility (AX) Trio**: Zero-dependency `ax_snapshot`, `ax_click`, and `ax_set_value` via `osascript` JXA — operate any app window by element role/title without stealing focus.
 - **Feishu/Lark Native Integration**: `feishu_report` (with automatic offline queue & retry), `feishu_read`, `feishu_search` (auto-paginated fallback up to 250 messages), and `feishu_cli` across Docs/Wiki/Drive/Base/Task/Calendar.
@@ -32,7 +32,7 @@ flowchart LR
     C[ChatGPT Web<br/>OAuth 2.0 + PKCE] -->|HTTPS| T
     D[AWS Quick Desktop / Local<br/>stdio] -->|stdio| O
   end
-  T -->|http://127.0.0.1:8790| O[OmniBridge<br/>v2.8.0 · 75 Tools]
+  T -->|http://127.0.0.1:8790| O[OmniBridge<br/>v2.8.1 · 76 Tools]
   O --> F[Files & Search<br/>rg / fd / pandoc / officecli]
   O --> N[Obsidian Vault<br/>read / write / patch / audit]
   O --> A[macOS AX & Desktop<br/>ax_* / screenshot / window_manage]
@@ -88,7 +88,7 @@ node test.mjs
 
 ---
 
-## Tools (75)
+## Tools (76)
 
 Query `tools/list` or `workspace_spec` at runtime for the authoritative list and schemas.
 
@@ -97,7 +97,7 @@ Query `tools/list` or `workspace_spec` at runtime for the authoritative list and
 - **Obsidian**: `obsidian_search`, `obsidian_read` (`bytes`/`mtime`/`sha256`), `obsidian_write`, `obsidian_patch`, `obsidian_audit`, `obsidian_cli`
 - **Feishu / GitHub**: `feishu_report` (with offline queue), `feishu_read`, `feishu_search` (auto-paginated fallback), `feishu_cli`, `gh_cli`, `git_status`, `git_diff`, `git_log`
 - **Office, Docs, PDF & Web**: `office_cli`, `doc_convert` (`pandoc`/`soffice`), `doc_read` (`textutil`/`pdftotext`/`pandoc`), `pdf_tool` (`liteparse`/`pdftotext`/`pdftoppm`/`pdfinfo`/`mutool`), `web_read` (WeChat + Markdown), `browser_verify` (Playwright Chrome + static server + accessibility)
-- **macOS AX, Desktop, Media & System**: `ax_snapshot`, `ax_click`, `ax_set_value`, `desktop_control`, `window_manage`, `screenshot`, `image_convert`, `image_resize`, `ocr_image` (`mac-ocr`/`tesseract`), `media_probe`, `video_frames`, `clipboard_read`, `clipboard_write`, `notify`, `notes_read`, `notes_append`, `shortcuts_list`, `system_status`, `net_diag`, `cli_registry`, `cli_run`
+- **macOS AX, Desktop, Media & System**: `ax_snapshot`, `ax_click`, `ax_set_value`, `desktop_control`, `window_manage`, `screenshot`, `image_convert`, `image_resize`, `ocr_image` (`mac-ocr`/`tesseract`), `media_probe`, `video_frames`, `fframes_render` (`fframes + Bob`), `clipboard_read`, `clipboard_write`, `notify`, `notes_read`, `notes_append`, `shortcuts_list`, `system_status`, `net_diag`, `cli_registry`, `cli_run`
 - **State & DSH**: `checkpoints_manage`, `memory_manage`, `collab_board`, `dispatch_registry`, `seal_status`, `gate_report`
 
 ---
