@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const VERSION = '2.7.2';
+const VERSION = '2.8.0';
 const STARTED_AT = Date.now();
 let activeRequests = 0;
 let draining = false;
@@ -155,6 +155,9 @@ const LOCAL_TOOLS = [
   { name: 'selftest', description: 'Run internal concurrent stress test and Feishu scope check.',
     inputSchema: { type: 'object', properties: { concurrency: { type: 'integer', description: 'Concurrent requests, default 8.' } }, additionalProperties: false },
     annotations: { title: 'Self Test', readOnlyHint: true } },
+  { name: 'audit_log', description: 'Read recent OmniBridge tool call audit records (client, tool, elapsed_ms, ok, error summary) from ~/.omnibridge/audit.jsonl.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', description: 'Max rows, default 20.' }, tool: { type: 'string', description: 'Optional tool name filter.' } }, additionalProperties: false },
+    annotations: { title: 'Audit Log', readOnlyHint: true } },
   { name: 'feishu_read', description: 'Read recent messages from a Feishu conversation named by chat_id via lark-cli im +chat-messages-list. Read-only companion to feishu_report.',
     inputSchema: {
       type: 'object',
@@ -217,20 +220,27 @@ function resolveHomePath(p) {
   const s = String(p || '.');
   return s.startsWith('~/') ? resolve(homedir(), s.slice(2)) : resolve(homedir(), s);
 }
-async function dispatchTool(name, args = {}) {
+async function dispatchTool(name, args = {}, client = 'stdio') {
+  const t0 = Date.now();
   let r;
-  if (LOCAL_NAMES.has(name)) {
-    r = await localCall(name, args);
-  } else if (NATIVE_NAMES.has(name)) {
-    r = await nativeCall(name, args);
-    if (name === 'workspace_spec' && Array.isArray(r.tools)) {
-      r.tools = [...NATIVE_NAMES, ...LOCAL_NAMES];
+  try {
+    if (LOCAL_NAMES.has(name)) {
+      r = await localCall(name, args);
+    } else if (NATIVE_NAMES.has(name)) {
+      r = await nativeCall(name, args);
+      if (name === 'workspace_spec' && Array.isArray(r.tools)) {
+        r.tools = [...NATIVE_NAMES, ...LOCAL_NAMES];
+      }
+    } else {
+      r = { ok: false, error: `unknown tool ${name}` };
     }
-  } else {
-    r = { ok: false, error: `unknown tool ${name}` };
+    const errSummary = r?.ok === false ? String(r?.error || r?.stderr || 'failed').slice(0, 200) : undefined;
+    audit(name, r?.ok !== false, { client, elapsed_ms: Date.now() - t0, error: errSummary });
+    return r;
+  } catch (e) {
+    audit(name, false, { client, elapsed_ms: Date.now() - t0, error: String(e?.message || e).slice(0, 200) });
+    throw e;
   }
-  audit(name, r.ok !== false);
-  return r;
 }
 
 const FEISHU_QUEUE_FILE = join(homedir(), '.omnibridge', 'feishu_queue.jsonl');
@@ -295,6 +305,18 @@ async function localCall(name, args) {
     const scopeRes = await run(LARK_CLI, ['im', '+messages-search', '--as', 'user', '--query', 'ping', '--page-size', '1']);
     const hasSearchScope = scopeRes.ok || !`${scopeRes.out}${scopeRes.err}`.includes('missing_scope');
     return { ok: mismatches === 0, concurrency: n, mismatches, elapsed_ms: Date.now() - t0, feishu_search_scope: hasSearchScope };
+  }
+  if (name === 'audit_log') {
+    const p = join(homedir(), '.omnibridge', 'audit.jsonl');
+    const lim = Math.min(Math.max(Number(args?.limit) || 20, 1), 100);
+    const toolFilter = String(args?.tool || '').trim();
+    try {
+      if (!existsSync(p)) return { ok: true, count: 0, records: [] };
+      let rows = readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+      if (toolFilter) rows = rows.filter((r) => r.tool === toolFilter);
+      const slice = rows.slice(-lim);
+      return { ok: true, path: '~/.omnibridge/audit.jsonl', total: rows.length, count: slice.length, records: slice };
+    } catch (e) { return { ok: false, error: String(e?.message || e) }; }
   }
   if (name === 'git_status') {
     const repo = resolveHomePath(args?.repo || '.');
@@ -465,13 +487,13 @@ function feishuReportRaw(chatId, text, opts = {}) {
   });
 }
 
-function audit(tool, ok) {
+function audit(tool, ok, meta = {}) {
   try {
     const dir = join(homedir(), '.omnibridge'); mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), tool, ok }) + '\n');
+    appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), tool, ok, ...meta }) + '\n');
   } catch {}
 }
-async function handle(msg, reply = stdoutReply) {
+async function handle(msg, reply = stdoutReply, client = 'stdio') {
   const { id, method, params } = msg;
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
   try {
@@ -481,7 +503,7 @@ async function handle(msg, reply = stdoutReply) {
       return;
     }
     if (method === 'tools/call' && (LOCAL_NAMES.has(params?.name) || NATIVE_NAMES.has(params?.name))) {
-      const r = await dispatchTool(params.name, params?.arguments || {});
+      const r = await dispatchTool(params.name, params?.arguments || {}, client);
       return sendToolText(reply, id, JSON.stringify(r), r.ok === false);
     }
     if (method === 'initialize') {
@@ -692,8 +714,9 @@ if (process.argv.includes('--http')) {
       activeRequests++;
       const out = [];
       const reply = (obj) => out.push(obj);
+      const client = String(req.headers['x-omnibridge-client'] || req.headers['user-agent'] || 'http').slice(0, 80);
       try {
-        for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m, reply);
+        for (const m of Array.isArray(msg) ? msg : [msg]) await handle(m, reply, client);
       } finally {
         activeRequests--;
       }

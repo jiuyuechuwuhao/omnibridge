@@ -647,24 +647,39 @@ else { target.value = val; JSON.stringify({ ok: true, value_set: val }); }`;
       }
       const errText = `${r.stdout}\n${r.stderr}`;
       if (errText.includes('missing_scope') && chatId) {
-        const fb = await run(larkBin, ['im', '+chat-messages-list', '--as', 'user', '--chat-id', chatId, '--page-size', '50', '--order', 'desc', '--no-reactions'], HOME, 25);
-        if (fb.ok) {
+        const maxPages = Math.min(Math.max(Number(args.max_pages) || 5, 1), 10);
+        let pageToken = '';
+        let pagesScanned = 0;
+        let scannedMessages = 0;
+        const allMsgs = [];
+        for (let p = 0; p < maxPages; p++) {
+          const listArgs = ['im', '+chat-messages-list', '--as', 'user', '--chat-id', chatId, '--page-size', '50', '--order', 'desc', '--no-reactions'];
+          if (pageToken) listArgs.push('--page-token', pageToken);
+          const fb = await run(larkBin, listArgs, HOME, 25);
+          if (!fb.ok) break;
           try {
-            const parsed = JSON.parse(fb.out || fb.stdout);
+            const parsed = JSON.parse(fb.stdout);
             const msgs = Array.isArray(parsed?.data?.messages) ? parsed.data.messages : [];
-            const qLower = query.toLowerCase();
-            const matches = msgs.filter((m) => !qLower || JSON.stringify(m).toLowerCase().includes(qLower)).slice(0, 20);
-            return {
-              ok: true,
-              fallback: 'chat_messages_list_filter',
-              note: 'missing search:message OAuth scope; filtered latest 50 messages in chat',
-              chat_id: chatId,
-              query,
-              count: matches.length,
-              matches,
-            };
-          } catch {}
+            pagesScanned++;
+            scannedMessages += msgs.length;
+            allMsgs.push(...msgs);
+            if (!parsed?.data?.has_more || !parsed?.data?.page_token) break;
+            pageToken = parsed.data.page_token;
+          } catch { break; }
         }
+        const qLower = query.toLowerCase();
+        const matches = allMsgs.filter((m) => !qLower || JSON.stringify(m).toLowerCase().includes(qLower)).slice(0, 20);
+        return {
+          ok: true,
+          fallback: 'chat_messages_list_paginated_filter',
+          note: `missing search:message OAuth scope; scanned ${scannedMessages} messages across ${pagesScanned} pages`,
+          chat_id: chatId,
+          query,
+          pages_scanned: pagesScanned,
+          scanned_messages: scannedMessages,
+          count: matches.length,
+          matches,
+        };
       }
       return { ok: false, stdout: r.stdout.slice(0, 6000), stderr: r.stderr.slice(0, 1000) };
     }
